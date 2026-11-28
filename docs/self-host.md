@@ -191,9 +191,9 @@ Heap tuning does not replace enough disk space for the index and backups.
 
 Use an existing Airbyte workspace and API application. Set `AIRBYTE_URL`,
 `AIRBYTE_CLIENT_ID`, `AIRBYTE_CLIENT_SECRET`, and `AIRBYTE_WORKSPACE_ID`. The app
-creates source definitions, sources, destinations, and connections only inside
-that workspace. It does not install or provision Airbyte. The connectors are
-tested on Airbyte's declarative runtime 7.45.1; Notion does not
+creates declarative source definitions, sources, destinations, and connections
+only inside that workspace. It does not install or provision Airbyte. The
+connectors are tested on Airbyte's declarative runtime 7.45.1; Notion does not
 load on 7.28.2, where Airbyte answers connection setup with an error. The app
 writes the reason for a failed setup to its log (`integration.provision.failed`).
 
@@ -253,9 +253,28 @@ and indexing pipeline. Token rotation is supported. An interrupted token
 exchange with an unknown outcome requires reconnecting that source.
 
 Granola takes a **workspace** API key in the Sources UI; personal API keys are
-not supported. GitHub uses your own read-only GitHub App. Its source container is
-in `connectors/github/`; build/register it in your Airbyte workspace as
-`OpenCrawl GitHub (app)`. Set `GITHUB_APP` to the base64 JSON bundle described by
+not supported.
+
+GitHub uses your own read-only GitHub App. If you supply an existing Airbyte
+workspace, build the source image from the OpenCrawl repository root.
+
+```sh
+docker build -t opencrawl/source-github:local connectors/github
+```
+
+Make the image available to the Airbyte workers. For a local `abctl` cluster with
+its default name, run `kind load docker-image opencrawl/source-github:local --name airbyte-abctl`.
+For a remote cluster, publish the image to a registry the workers can pull from.
+
+In the workspace specified by `AIRBYTE_WORKSPACE_ID`, open **Workspace settings →
+Sources → New connector → Add a new Docker connector**.
+Set the connector display name to exactly `OpenCrawl GitHub (app)`, the image
+name to `opencrawl/source-github`, and the tag to `local`. If you use a different
+image name or tag, set `AIRBYTE_GITHUB_REPOSITORY` and `AIRBYTE_GITHUB_TAG` to match
+the definition. Wait for Airbyte to finish registering the connector before
+connecting GitHub in OpenCrawl. See [Airbyte's custom connector guide](https://docs.airbyte.com/platform/operator-guides/using-custom-connectors).
+
+Set `GITHUB_APP` to the base64 JSON bundle described by
 `src/integrations/github.mts`: `appId`, `slug`, `clientId`, `clientSecret`, and the
 generated PEM `privateKey`. Keep this bundle in the private environment file.
 Configure the App's callback URL as
