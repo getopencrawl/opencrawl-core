@@ -6,6 +6,10 @@ const controlRoles = new Set(['button', 'textbox', 'combobox', 'listbox', 'check
 const isDesignFile = (file: string) => file.startsWith('src/design/');
 const isNavigationOwner = (file: string) => file === 'src/app.tsx' || file === 'src/onboarding/shell.tsx';
 
+export function architecturePath(file: string): string {
+  return file.replaceAll('\\', '/');
+}
+
 /** Recognize static JSX values without pretending to resolve arbitrary runtime code. */
 function staticValues(node: ts.Node | undefined): string[] {
   if (!node) return [];
@@ -48,7 +52,8 @@ export function inspectUiText(file: string, text: string): ArchitectureViolation
 }
 
 /** Deliberately small: failures are concrete code ownership rules, not taste scores. */
-export function inspectSource(file: string, text: string): ArchitectureViolation[] {
+export function inspectSource(sourcePath: string, text: string): ArchitectureViolation[] {
+  const file = architecturePath(sourcePath);
   const violations = inspectUiText(file, text);
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
   const report = (node: ts.Node, rule: string, message: string) => violations.push({file, line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1, rule, message});
