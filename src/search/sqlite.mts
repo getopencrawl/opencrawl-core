@@ -5,11 +5,12 @@ import {mkdirSync, openSync, closeSync, existsSync} from 'node:fs';
 import {dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import type {TenantPrincipal} from '../sessions/types.mjs';
-import type {Aggregation, Corpus, IndexHit, OpenSearchResponse, RealmOptions, SearchDocument, SearchRealm} from './types.mjs';
+import type {Aggregation, Corpus, IndexHit, OpenSearchResponse, QueryBody, RealmOptions, SearchDocument, SearchRealm} from './types.mjs';
 import {fail, realmDocument, realmField, realmIndex} from './realm-format.mjs';
 import {applyPatch, applyWrite} from './mutations.mjs';
 import {and, keys, object, QueryCompiler, readHits, unsupported} from './sqlite-query.mjs';
 import {aggregate} from './sqlite-aggregations.mjs';
+import {sqliteCall, type SqliteSpec} from './sqlite-thread.mjs';
 
 const APPLICATION_ID = 0x4f435346; // OCSF: prevents opening an unrelated SQLite DB.
 const VERSION = 1;
@@ -24,9 +25,22 @@ export function sqlitePath(endpoint: string): string {
   return fileURLToPath('file:' + url.pathname);
 }
 
+interface SqliteThreadState {__opencrawlSqliteWorker?: boolean; __opencrawlSqliteCancel?: Int32Array}
+const threadState = globalThis as typeof globalThis & SqliteThreadState;
+const onSqliteThread = () => threadState.__opencrawlSqliteWorker === true;
+function searchTimeout(body: QueryBody): number {
+  keys(body, ['query', 'size', 'from', 'sort', 'search_after', '_source', 'aggs', 'track_total_hits', 'track_scores', 'timeout']);
+  const duration = body.timeout === undefined ? null : typeof body.timeout === 'string' && /^(\d+)(ms|s)$/.exec(body.timeout);
+  if (duration === false || body.timeout !== undefined && !duration) unsupported('timeout (use milliseconds or seconds)');
+  const timeout = duration ? Number(duration[1]) * (duration[2] === 's' ? 1000 : 1) : Infinity;
+  if (duration && !Number.isSafeInteger(timeout)) unsupported('timeout');
+  return timeout;
+}
+
 /** One local, durable index file; realm/corpus scoping stays mandatory. Each
  * operation owns and closes its connection, so resolver eviction cannot leak
- * handles. WAL coordinates the API and indexing worker on the same host. */
+ * handles. WAL coordinates the API and indexing worker on the same host.
+ * The API calls this on a background thread; the thread itself runs the work. */
 export function createSqliteRealm(options: RealmOptions): SearchRealm {
   const {tenantId, endpoint, environment = 'selfhost', generation = 'v1'} = options;
   if (typeof tenantId !== 'string' || !tenantId) throw fail('Realm tenant required', 403);
@@ -87,6 +101,13 @@ export function createSqliteRealm(options: RealmOptions): SearchRealm {
         const n = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : NaN;
         return Number.isFinite(n) ? n : null;
       });
+      // Non-deterministic so a caller timeout can stop a scan between rows.
+      // Returning 1 leaves the scope predicate unchanged.
+      db.function('opencrawl_tick', () => {
+        const flag = threadState.__opencrawlSqliteCancel;
+        if (flag && Atomics.load(flag, 0) !== 0) throw fail('SQLite search exceeded timeout');
+        return 1;
+      });
       let owner = db.prepare('SELECT tenant FROM realms WHERE name=?').get(index);
       if (!owner) {
         if (!create) throw fail('Realm index does not exist', 404);
@@ -123,14 +144,14 @@ export function createSqliteRealm(options: RealmOptions): SearchRealm {
     db.prepare(`INSERT INTO ${fts}(rowid,title,text,topic) VALUES (?,?,?,?)`).run(rowid, typeof document.title === 'string' ? document.title : '', typeof document.text === 'string' ? document.text : '', corpus === 'board' && typeof metadata.topic === 'string' ? metadata.topic : '');
   }
   const validateId = (id: string) => {if (typeof id !== 'string' || !/^[A-Za-z0-9_:-]{1,256}$/.test(id)) throw fail('Invalid document ID', 400);};
-  return {
+  const realm: SearchRealm = {
     backend: 'sqlite', index, tenantId, identity: endpoint + '/' + index, scope,
     async ensureIndex() {withDatabase(false, true, () => undefined);},
     async refresh(principal) {scope(principal); return withDatabase(false, true, response);},
     collection(corpus) {
       if (!corpora.has(corpus)) throw fail('Invalid corpus', 400);
       const encode = (id: string, doc: SearchDocument) => {validateId(id); if (doc.tenantId !== tenantId) throw fail('Document realm scope mismatch', 403); return realmDocument(corpus, id, doc);};
-      const whereScope = () => ({sql: "d.realm=? AND d.corpus=? AND json_extract(d.document,'$.tenantId')=?", args: [index, corpus, tenantId]});
+      const whereScope = () => ({sql: "d.realm=? AND d.corpus=? AND json_extract(d.document,'$.tenantId')=? AND opencrawl_tick()", args: [index, corpus, tenantId]});
       const decode = (hit: IndexHit): IndexHit => {
         const d = hit._source;
         if (d.schema !== 1 || d.tenantId !== tenantId || d.corpus !== corpus || hit._id !== corpus + ':' + d.id || !d[corpus]) throw fail('Realm response ownership scope mismatch');
@@ -147,12 +168,8 @@ export function createSqliteRealm(options: RealmOptions): SearchRealm {
         field: (field: string) => realmField(corpus, field), encode, id: (id: string) => corpus + ':' + id,
         async search(principal, body, {createIfMissing = true} = {}) {
           scope(principal);
-          keys(body, ['query', 'size', `from`, 'sort', 'search_after', '_source', 'aggs', 'track_total_hits', 'track_scores', 'timeout']);
+          const timeout = searchTimeout(body);
           const started = performance.now();
-          const duration = body.timeout === undefined ? null : typeof body.timeout === 'string' && /^(\d+)(ms|s)$/.exec(body.timeout);
-          if (duration === false || body.timeout !== undefined && !duration) unsupported('timeout (use milliseconds or seconds)');
-          const timeout = duration ? Number(duration[1]) * (duration[2] === 's' ? 1000 : 1) : Infinity;
-          if (duration && !Number.isSafeInteger(timeout)) unsupported('timeout');
           const result = withDatabase(false, createIfMissing, db => {
             const compiler = new QueryCompiler(fts), where = and(whereScope(), compiler.query(body.query ?? {match_all: {}}));
             const score = compiler.score(), output = response();
@@ -164,8 +181,7 @@ export function createSqliteRealm(options: RealmOptions): SearchRealm {
             if (body.aggs) output.aggregations = aggregate(db, fts, where, score, body.aggs) as Record<string, Aggregation>;
             return output;
           });
-          // Synchronous SQLite cannot be interrupted by the JS event loop. Never
-          // return a successful result after the caller's elapsed-time budget.
+          // The caller may already have cancelled. Never return success after its budget.
           if (performance.now() - started >= timeout) throw fail('SQLite search exceeded timeout');
           return result;
         },
@@ -237,6 +253,36 @@ export function createSqliteRealm(options: RealmOptions): SearchRealm {
           });
           return withDatabase(true, true, db => {const previous = get(db, id); put(db, corpus, id, previous ? applyPatch(previous, fields) : doc); return response();});
         },
+      };
+    },
+  };
+  if (onSqliteThread()) return realm;
+  return delegateSqliteRealm(realm, {endpoint, tenantId, environment, generation, index: options.index});
+}
+
+function delegateSqliteRealm(realm: SearchRealm, spec: SqliteSpec): SearchRealm {
+  return {
+    backend: realm.backend, index: realm.index, tenantId: realm.tenantId, identity: realm.identity,
+    scope: principal => realm.scope(principal),
+    ensureIndex: () => sqliteCall(spec, {op: 'ensureIndex'}, null),
+    refresh: principal => sqliteCall(spec, {op: 'refresh', principal}, null),
+    collection(corpus) {
+      const local = realm.collection(corpus);
+      return {
+        field: field => local.field(field),
+        encode: (id, document) => local.encode(id, document),
+        id: id => local.id(id),
+        async search(principal, body, options) {
+          realm.scope(principal);
+          const timeout = searchTimeout(body);
+          if (timeout === 0) throw fail('SQLite search exceeded timeout');
+          return sqliteCall(spec, {op: 'search', corpus, principal, body, createIfMissing: options?.createIfMissing ?? true}, Number.isFinite(timeout) ? timeout : null);
+        },
+        mget: (principal, ids) => sqliteCall(spec, {op: 'mget', corpus, principal, ids}, null),
+        bulk: (principal, items) => sqliteCall(spec, {op: 'bulk', corpus, principal, items}, null),
+        delete: (principal, ids) => sqliteCall(spec, {op: 'delete', corpus, principal, ids}, null),
+        byQuery: (principal, operation, query, mutation) => sqliteCall(spec, {op: 'byQuery', corpus, principal, operation, query, mutation}, null),
+        update: (principal, id, update) => sqliteCall(spec, {op: 'update', corpus, principal, id, update}, null),
       };
     },
   };

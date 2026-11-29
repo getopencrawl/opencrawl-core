@@ -30,7 +30,9 @@ Upload-only principals cannot read. The browser receives daily numbers only.
 OpenSearch and the operator-owned SQLite adapter exercise the same operation.
 
 Reads are bounded to 25 pages of 2,000 session groups, a two-second query timeout,
-and an eight-second scan budget checked between pages. Inexact counts, failed
+and an eight-second scan budget checked between pages. On SQLite the scan runs
+off the API event loop and is cancelled when that timeout expires, so a large
+local index cannot freeze health checks or other routes. Inexact counts, failed
 shards, timeouts, cursor repetition, changing remaining counts, missing identity
 coverage and exhausted limits fail the chart as unavailable. No partial series
 is shown as complete, and the other Usage sections remain available. A visible
