@@ -124,12 +124,16 @@ retry and authoritative visibility checks remain required for both.
 SQLite computes exact SQL counts/cardinality for supported aggregations.
 Workspace facets still describe the authorized candidate window, as before.
 Aggregation output is bounded to 10,000 buckets per request; oversized requests
-fail explicitly. SQLite work is synchronous in the process, so expensive
-queries or writer contention can affect API latency. This adapter targets
-smaller single-host installations; no throughput or corpus-size guarantee is
-implied by the conformance suite.
-The internal query timeout is checked before returning results; it cannot
-interrupt an executing synchronous SQLite statement. Requests exceeding it fail.
+fail explicitly. Each API process runs SQLite on one background thread, so a search or
+aggregation does not freeze HTTP, health checks, or other main-thread work.
+That thread serves every SQLite call in the process: a long read still delays
+later SQLite work and can occupy a core. Writer contention still waits on
+SQLite's lock. This adapter targets smaller single-host installations; no
+throughput or corpus-size guarantee is implied by the conformance suite.
+A caller timeout fails the request and cancels the running scan. Statements
+check that cancel flag between rows, then the connection closes. A scan that
+finishes after its budget is still an error. Calls with no timeout run to
+completion on the SQLite thread.
 
 The index uses an application ID and schema version and rejects unrelated or
 unsupported SQLite files. A newly created file is mode 0600. Back up/restore the
