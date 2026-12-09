@@ -170,7 +170,7 @@ export function createCountActivities({resolve, environment, providers, state, s
                 await readRecords(reader.store, key, envelope => {
                   checkCancelled();
                   add(recordKey(envelope._airbyte_data, streams.get(stream)!.primaryKey));
-                }, {mode:'count', heartbeat, maxExpanded:(binding.provider === 'github' ? 2 : 1) * 1024 ** 3});
+                }, {mode:'count', heartbeat, source: {provider: binding.provider, stream}});
               });
               changedParts++;
               heartbeat?.({changedParts});

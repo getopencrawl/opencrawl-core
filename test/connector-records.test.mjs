@@ -20,6 +20,36 @@ test('oversized lines fail before consumption, both with and without a terminati
     await assert.rejects(readRecords(store(compressed), 'fixture', () => assert.fail('oversized row consumed')), /line exceeds/);
   }
 });
+test('GitHub PR indexing and counting reach later rows after a large changed-file list', async () => {
+  const source = {provider: 'github', stream: 'pull_requests'};
+  const base = {repository: 'owner/repo', number: 17, body: 'Review the docs', reviews: [{id: 4, body: 'Looks good'}]};
+  const first = {_airbyte_extracted_at: 1, _airbyte_data: {...base, files: [{patch: 'x'.repeat(17 * 1024 ** 2)}]}};
+  const next = {_airbyte_extracted_at: 2, _airbyte_data: {repository: 'owner/repo', number: 18, files: []}};
+  const compressed = gzipSync(JSON.stringify(first) + '\n' + JSON.stringify(next));
+  for (const mode of ['index', 'count']) {
+    const rows = [];
+    const result = await readRecords(store(compressed), 'fixture', row => rows.push(row), {source, mode});
+    assert.deepEqual(rows, [{_airbyte_extracted_at: 1, _airbyte_data: base}, next]);
+    assert.deepEqual(result, {sha256: createHash('sha256').update(compressed).digest('hex'), records: 2});
+  }
+});
+test('only the GitHub PR file list qualifies for the larger raw line limit', async () => {
+  const source = {provider: 'github', stream: 'pull_requests'};
+  const big = 'x'.repeat(16 * 1024 ** 2);
+  const row = (_airbyte_data, meta = {}) => gzipSync(JSON.stringify({_airbyte_extracted_at: 1, _airbyte_data, _airbyte_meta: meta}));
+  const validList = row({files: [{patch: big}]});
+  const cases = [
+    [validList, {provider: 'github', stream: 'issues'}, /line exceeds/],
+    [validList, {provider: 'slack', stream: 'pull_requests'}, /line exceeds/],
+    [row({files: [], body: big}), source, /line exceeds/],
+    [row({files: big}), source, /line exceeds/],
+    [row({files: [big, big]}), source, /line exceeds/],
+    [row({files: [big]}, {changes: ['lossy']}), source, /lossy source changes/],
+  ];
+  for (const [bytes, scope, expected] of cases) {
+    await assert.rejects(readRecords(store(bytes), 'fixture', () => assert.fail('invalid row consumed'), {source: scope}), expected);
+  }
+});
 test('invalid UTF-8 at the end of a line fails closed', async () => {
   const compressed = gzipSync(Buffer.concat([Buffer.from('{"_airbyte_data":{"text":"'), Buffer.from([0xc3]), Buffer.from('"},"_airbyte_extracted_at":1}\n')]));
   await assert.rejects(readRecords(store(compressed), 'fixture', () => assert.fail('invalid UTF-8 consumed')), /UTF-8/);
