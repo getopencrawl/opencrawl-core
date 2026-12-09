@@ -92,3 +92,23 @@ test('a malformed checkpoint from a concurrent writer cannot clear privacy revie
   await assert.rejects(run(),/Invalid session privacy score/);
   assert.equal(store.data.size,1);
 });
+
+test('a withdrawal or cancellation between portions stops new provider calls',async()=>{
+  for(const withdrawal of [true,false]){
+    const store=memorySessionStore(),owner={tenantId:'org_one',userId:'user_one'};
+    const preferences=createPrivacyPreferences(store,'capture',()=>true);
+    let calls=0,cancelled=false;
+    const reviewer={preferences,version:'v',async score(_body,_rules,checkpoint){
+      await checkpoint('first',async()=>{calls++;return [0];});
+      if(withdrawal)await preferences.change(owner,{...await preferences.read(owner),enabled:false});
+      else cancelled=true;
+      return Math.max(...await checkpoint('second',async()=>{calls++;return [0];}));
+    }};
+    const batch={events:[{id:'one',kind:'message',data:{role:'user',content:'long content'}}]};
+    await assert.rejects(reviewSessionPrompts(reviewer,owner,batch,'capture/session/batch',store,async()=>{
+      if(cancelled)throw Error('Activity cancelled');
+    }),withdrawal?/preference changed/:/cancelled/);
+    assert.equal(calls,1);
+    assert.equal([...store.data.keys()].filter(key=>key.includes('/privacy/')&&!key.includes('/chunks/')).length,0);
+  }
+});

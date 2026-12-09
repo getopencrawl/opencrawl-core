@@ -210,7 +210,11 @@ export function createSessionPipeline({store,privacy,userMessages,eventIdentitie
         const writes=sessionWriteStore(store,prefix,scope,batch.harness,batch.sessionId);
         if(!control && !await store.get(key+'.privacy-cleared',{maxBytes:32})){
           if(!privacy)throw Error('Session privacy reviewer unavailable');
-          const flagged=await reviewSessionPrompts(privacy,scope,batch,key,writes);
+          const flagged=await reviewSessionPrompts(privacy,scope,batch,key,writes,async()=>{
+            await checkActive();
+            if(await controls.read(scope,'sessions',batch.harness,batch.sessionId)||(await barrier.inspect()).closed)
+              throw Error('Session control changed during privacy review');
+          });
           if(flagged)control=await controls.update(scope,'sessions',batch.harness,batch.sessionId,
             current=>current??{visibility:'private',visibilitySource:'automatic',deletedAt:null});
         }

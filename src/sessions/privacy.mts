@@ -99,7 +99,7 @@ async function savedReview<T>(store:ObjectStore,key:string,field:'score'|'signal
   if(!winner)throw Error('Missing session privacy receipt');
   return validate(JSON.parse(winner.toString())[field]);
 }
-export async function reviewSessionPrompts(reviewer:PrivacyReviewer,owner:Principal,batch:import('./types.mjs').SessionBatch,key:string,store:ObjectStore) {
+export async function reviewSessionPrompts(reviewer:PrivacyReviewer,owner:Principal,batch:import('./types.mjs').SessionBatch,key:string,store:ObjectStore,checkActive:()=>Promise<void>=async()=>{}) {
   if(!await reviewer.preferences.eligible(owner))return false;
   const preference=await reviewer.preferences.read(owner);
   if(!preference.enabled)return false;
@@ -108,7 +108,12 @@ export async function reviewSessionPrompts(reviewer:PrivacyReviewer,owner:Princi
     const body=privacyPrompt(event);
     if(body==null)continue;
     const receipt=directory+digest(JSON.stringify([reviewer.version,preference.revision,event.id]));
-    const checkpoint:PrivacyCheckpoint=(part,evaluate)=>savedReview(store,receipt+'/chunks/'+digest(JSON.stringify(part))+'.json','signals',checkedSignals,evaluate);
+    const checkpoint:PrivacyCheckpoint=(part,evaluate)=>savedReview(store,receipt+'/chunks/'+digest(JSON.stringify(part))+'.json','signals',checkedSignals,async()=>{
+      await checkActive();
+      const current=await reviewer.preferences.read(owner);
+      if(!current.enabled||current.revision!==preference.revision)throw Error('Session privacy preference changed during review');
+      return evaluate();
+    });
     const score=await savedReview(store,receipt+'.json','score',checkedScore,()=>reviewer.score(body,preference.rules,checkpoint));
     if(score>=0.8)return true;
   }
