@@ -69,6 +69,27 @@ test('presentation-node fallback text remains available even with populated bloc
  assert.ok(body.includes('Accessible representation'));assert.ok(body.includes('Rendered content'));
 });
 
+test('rich text section fallbacks preserve formatted words and exclude opaque fields',()=>{
+ const fallback={type:'rich_text_section',elements:[{type:'text',text:'release'},{type:'text',text:'s',style:{bold:true}}],
+  metadata:{text:'HIDDEN_METADATA'},value:'HIDDEN_PAYLOAD'};
+ const blocks=[{type:'rich_text',elements:[{type:'custom_element',text:'Summary',fallback}]}];
+ assert.equal(slackMessageText({blocks}),'Summary\nreleases');
+ for(const invalid of [{type:'rich_text_section',elements:42},{type:'private_metadata',text:'HIDDEN'}]){
+  assert.throws(()=>slackMessageText({blocks:[{type:'custom_element',fallback:invalid}]}),/Invalid Slack/);
+ }
+});
+
+test('empty table cells preserve neighboring text in messages and thread replies',()=>{
+ const table={type:'table',rows:[[null,{type:'plain_text',text:'East'},null],[{type:'plain_text',text:'West'},null]]};
+ const data={channel_id:'C123',ts:'1234567890.000001',attachments:[{blocks:[table]}]};
+ for(const stream of ['messages','threads']){
+  const item=normalizeSlack(binding,stream,{_airbyte_extracted_at:1000,_airbyte_data:data},'raw');
+  assert.equal(item.document.text,'East\nWest');
+ }
+ assert.throws(()=>slackMessageText({blocks:[{type:'rich_text',elements:[null]}]}),/Invalid Slack content node/);
+ assert.throws(()=>slackMessageText({blocks:[{type:'table',rows:[[false]]}]}),/Invalid Slack content node/);
+});
+
 test('public message attribution and reaction labels survive without profile contacts or payloads',()=>{
  const body=slackMessageText({text:'The complete message',username:'Custom sender',
   bot_profile:{name:'Release assistant',token:'HIDDEN_BOT_TOKEN'},
