@@ -74,25 +74,30 @@ export function redactPrivacyText(value:string,field?:string) {
     .replace(/\b[A-Za-z0-9_+/=-]{20,}\b/g,token=>[/[a-z]/,/[A-Z]/,/[0-9]/,/[_+/=-]/].filter(pattern=>pattern.test(token)).length>=3||/^[a-f0-9]{24,}$/i.test(token)?'[REDACTED]':token);
 }
 
-/** A score for a deterministic part of this event under the current review policy and owner rules. */
-export type PrivacyScoreCheckpoint=(part:string,evaluate:()=>Promise<number>)=>Promise<number>;
+/** Normalized privacy signals from a deterministic part of this event, policy and rule revision. */
+export type PrivacyCheckpoint=(part:string,evaluate:()=>Promise<number[]>)=>Promise<number[]>;
 export interface PrivacyReviewer {
   preferences:PrivacyPreferences;
   version:string;
-  score:(body:unknown,rules:string,checkpoint?:PrivacyScoreCheckpoint)=>Promise<number>;
+  score:(body:unknown,rules:string,checkpoint?:PrivacyCheckpoint)=>Promise<number>;
 }
-function checkedScore(score:unknown):number {
-  if(typeof score!=='number'||!Number.isFinite(score)||score<0||score>1)throw Error('Invalid session privacy score');
-  return score;
+function checkedScore(value:unknown):number {
+  if(typeof value!=='number'||!Number.isFinite(value)||value<0||value>1)throw Error('Invalid session privacy score');
+  return value;
 }
-async function savedScore(store:ObjectStore,key:string,evaluate:()=>Promise<number>):Promise<number> {
-  const stored=await store.get(key,{maxBytes:128});
-  if(stored)return checkedScore(JSON.parse(stored.toString()).score);
-  const score=checkedScore(await evaluate());
-  if(await store.compareAndSet(key,null,Buffer.from(JSON.stringify({score}))))return score;
-  const winner=await store.get(key,{maxBytes:128});
+function checkedSignals(value:unknown):number[] {
+  if(!Array.isArray(value)||!value.length||value.length>32)throw Error('Invalid session privacy signals');
+  return Array.from(value,checkedScore);
+}
+async function savedReview<T>(store:ObjectStore,key:string,field:'score'|'signals',validate:(value:unknown)=>T,evaluate:()=>Promise<T>):Promise<T> {
+  const limit={maxBytes:field==='score'?128:1024};
+  const stored=await store.get(key,limit);
+  if(stored)return validate(JSON.parse(stored.toString())[field]);
+  const value=validate(await evaluate());
+  if(await store.compareAndSet(key,null,Buffer.from(JSON.stringify({[field]:value}))))return value;
+  const winner=await store.get(key,limit);
   if(!winner)throw Error('Missing session privacy receipt');
-  return checkedScore(JSON.parse(winner.toString()).score);
+  return validate(JSON.parse(winner.toString())[field]);
 }
 export async function reviewSessionPrompts(reviewer:PrivacyReviewer,owner:Principal,batch:import('./types.mjs').SessionBatch,key:string,store:ObjectStore) {
   if(!await reviewer.preferences.eligible(owner))return false;
@@ -103,8 +108,8 @@ export async function reviewSessionPrompts(reviewer:PrivacyReviewer,owner:Princi
     const body=privacyPrompt(event);
     if(body==null)continue;
     const receipt=directory+digest(JSON.stringify([reviewer.version,preference.revision,event.id]));
-    const checkpoint:PrivacyScoreCheckpoint=(part,evaluate)=>savedScore(store,receipt+'/chunks/'+digest(JSON.stringify(part))+'.json',evaluate);
-    const score=await savedScore(store,receipt+'.json',()=>reviewer.score(body,preference.rules,checkpoint));
+    const checkpoint:PrivacyCheckpoint=(part,evaluate)=>savedReview(store,receipt+'/chunks/'+digest(JSON.stringify(part))+'.json','signals',checkedSignals,evaluate);
+    const score=await savedReview(store,receipt+'.json','score',checkedScore,()=>reviewer.score(body,preference.rules,checkpoint));
     if(score>=0.8)return true;
   }
   return false;
