@@ -5,6 +5,11 @@ import type {JsonObject, JsonValue} from '../sessions/types.mjs';
 export const LINEAR_API = 'https://api.linear.app/graphql';
 export const LINEAR_VERSION = '1.0.3';
 export const LINEAR_RUNTIME_VERSION = '7.45.1';
+export function linearRetryHeaders(headers: Record<string, string> = {}): Record<string, string> {
+  return Object.fromEntries(Object.entries(headers).filter(([name, value]) =>
+    /^(?:retry-after|x-ratelimit-(?:requests|endpoint-requests|complexity)-(?:reset|remaining|limit))$/i.test(name) && typeof value === 'string'));
+}
+
 const upstream = JSON.parse(readFileSync(new URL('./upstream/linear/manifest.json', import.meta.url), 'utf8')) as JsonObject;
 const object = (value: JsonValue | undefined) => value as JsonObject;
 const definitions = object(upstream.definitions);
