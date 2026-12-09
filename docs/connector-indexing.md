@@ -157,6 +157,12 @@ receipts avoid reprocessing successfully indexed objects. Entire-prefix sweeps
 are an initial bounded-memory discovery strategy, not an optimal large-corpus
 notification architecture. Monitor scan duration and lag before expanding scale.
 
+For GitHub, Slack and Linear, the listing activity checks up to eight scoped
+object receipts at a time. Missing or unreadable receipts send the source file
+to an indexing activity for its normal checks and retries. A fully indexed page
+still advances the source cursor, including the transition to Linear's visibility
+sweep.
+
 Reindex into a new index generation, which creates separate receipts; verify
 results before changing the query target. Keep the previous index for rollback.
 Back up raw S3 data and Temporal's persistent database. Restoring source data into
