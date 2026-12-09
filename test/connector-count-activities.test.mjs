@@ -189,6 +189,18 @@ test('foreign listings and cancelled jobs cannot promote a source measurement', 
   assert.deepEqual(f.reads,[]);assert.deepEqual(f.published,[]);
 });
 
+test('the GitHub count activity counts later PRs when a changed-file list exceeds 16 MiB', async () => {
+  const stream = 'pull_requests';
+  const f = setup({...provider, connector: {manifest: {streams: [{name: stream, primary_key: ['repository', 'number']}]}},
+    progressStream: [stream], progress: [], streams: [{name: stream, syncMode: 'incremental_append'}]});
+  f.data.set(key(stream, 2), rows(
+    {repository: 'owner/repo', number: 1, files: [{patch: 'x'.repeat(17 * 1024 ** 2)}]},
+    {repository: 'owner/repo', number: 2, files: []}
+  ));
+  await f.finish(await f.pass([2]));
+  assert.deepEqual(f.published, [{pull_requests: 2}]);
+});
+
 test('landed primary keys remain countable through unrelated Airbyte changes or missing extraction times',async()=>{
   const f=setup({...provider,progress:[]}), path=key('files',2);
   const flagged={_airbyte_extracted_at:1,_airbyte_data:{path:'same',size:null},_airbyte_meta:{changes:[{field:'size',change:'NULLED'}]}};
