@@ -38,7 +38,7 @@ export function connectorActivities({resolve}: ConnectorActivityOptions) {
           throw Object.assign(new Error('Connector binding changed during indexing'), {permanent: true});
         }
         if (Context.current().cancellationSignal.aborted) throw new Error('Indexing cancelled');
-      }});
+      }}, {listPendingOnly: true});
       const result = action === 'listPage' ? await pipeline.listPage(input) : await pipeline.processObject(input as {key: string});
       if (action === 'listPage') assertSourcePaginationPage(result);
       return result;

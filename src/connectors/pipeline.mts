@@ -14,7 +14,7 @@ const visibilityCursor = 'linear-visibility:';
 const visibilityIntervalMs = 60 * 60 * 1000;
 
 /** One fixed authorized connection, one scoped bucket adapter, one scoped index. */
-export function createConnectorPipeline({binding, store, search, linear, checkActive = async () => {}, heartbeat = () => {}}: PipelineOptions) {
+export function createConnectorPipeline({binding, store, search, linear, checkActive = async () => {}, heartbeat = () => {}}: PipelineOptions, {listPendingOnly = false} = {}) {
   validateBinding(binding);
   if(binding.provider==='linear'&&!linear)throw new Error('Linear permission adapter required for indexing');
   if (['granola', 'circleback', 'notion'].includes(binding.provider)) return createWorkspacePipeline({binding, store, search, checkActive, heartbeat});
@@ -59,7 +59,22 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
       }
       const page = await store.listPage(binding.rawPrefix, {continuationToken: cursor, maxKeys: 100});
       const keys = page.keys.filter(key => selectedObject(binding, key));
-      return {keys, cursor: page.nextToken || (binding.provider === 'linear' ? visibilityCursor : null), ignored: page.keys.length - keys.length};
+      const next = page.nextToken || (binding.provider === 'linear' ? visibilityCursor : null);
+      const ignored = page.keys.length - keys.length;
+      if (!listPendingOnly || !keys.length) return {keys, cursor: next, ignored};
+
+      const pending: string[] = [];
+      for (let start = 0; start < keys.length; start += 8) {
+        const group = keys.slice(start, start + 8);
+        const receipts = await Promise.allSettled(group.map(key =>
+          store.get(receiptKey(binding, search.identity, key), {maxBytes: 8192})));
+        for (const [i, receipt] of receipts.entries()) {
+          // A read failure leaves the individual object on its ordinary durable retry path.
+          if (receipt.status === 'rejected' || !receipt.value) pending.push(group[i]);
+        }
+      }
+      await active();
+      return {keys: pending, cursor: next, ignored};
     },
     async processObject({key}: {key: string}) {
       await active();

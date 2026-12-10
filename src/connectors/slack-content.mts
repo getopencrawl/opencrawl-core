@@ -64,7 +64,11 @@ export function slackMessageText(data: Record<string, unknown>) {
         chunks.push(...alternatives);
         break;
       }
-      case 'table': list(value.rows, children); break;
+      case 'table':
+        list(value.rows, row => list(row, cell => {
+          if (cell !== null) node(cell, depth + 1);
+        }));
+        break;
       case 'link': add(value.text); add(value.url); break;
       case 'image': textObject(value.title); add(value.alt_text); break;
       case 'video': textObject(value.title); textObject(value.description); add(value.alt_text); break;
@@ -94,7 +98,13 @@ export function slackMessageText(data: Record<string, unknown>) {
         textObject(value.text); textObject(value.title); textObject(value.description);
         textObject(value.placeholder); add(value.alt_text);
     }
-    add(value.fallback);
+    const fallback = value.fallback;
+    if (isRecord(fallback) && fallback.type === 'rich_text_section') {
+      if (!Array.isArray(fallback.elements)) invalidRecord('Invalid Slack rich text fallback');
+      node(fallback, depth + 1);
+    } else {
+      add(fallback);
+    }
     confirmation(value.confirm);
   }
   function group(visit: () => void) {

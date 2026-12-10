@@ -1,5 +1,5 @@
 import type {Proxy, ProxyRequest, ProxyResponse} from './types.mjs';
-import {LINEAR_API, LINEAR_KINDS, linearQueryStream, linearRecordPath} from './linear-upstream.mjs';
+import {LINEAR_API, LINEAR_KINDS, linearRetryHeaders, linearQueryStream, linearRecordPath} from './linear-upstream.mjs';
 export {LINEAR_API} from './linear-upstream.mjs';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -9,6 +9,16 @@ export function linearId(value: unknown): asserts value is string {
 type Row = Record<string, unknown>;
 interface GraphError {message?: string; extensions?: {code?: string}; path?: Array<string | number>}
 interface GraphResponse<T> {data?: T; errors?: GraphError[]}
+class LinearRateLimit extends Error {
+  constructor(readonly headers: Record<string, string>) { super('Linear rate limit exceeded'); }
+}
+
+function checkRateLimit(response: ProxyResponse<GraphResponse<unknown>>) {
+  if (response.status === 429 || (Array.isArray(response.data?.errors) && response.data.errors.some(error => error?.extensions?.code === 'RATELIMITED'))) {
+    throw new LinearRateLimit(linearRetryHeaders(response.headers));
+  }
+}
+
 // Linear returns INPUT_ERROR for some archived/deleted singular resources.
 // Only its exact missing-entity response is a denial; other input errors still fail.
 const missingResource = (error: GraphError, field: string) => error.extensions?.code === 'ENTITY_NOT_FOUND' ||
@@ -22,6 +32,7 @@ export interface LinearAccess {
 }
 export async function linearQuery<T>(request: Proxy, query: string, variables: Row = {}): Promise<T> {
   const response = await request<GraphResponse<T>>({endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'}, body: {query, variables}});
+  checkRateLimit(response);
   if (response.status !== 200 || response.data?.errors?.length || !response.data?.data) throw new Error('Linear read failed');
   return response.data.data;
 }
@@ -117,6 +128,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
     let after: string | null = null;
     for (let page = 0; page < 1000; page++) {
       const response = await request<GraphResponse<{issue: Row}>>({endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'}, body: {query: `query OpenCrawlHistoryAccess($id: String!, $after: String) { issue(id: $id) { ${issueFields} history(first: 250, after: $after, includeArchived: true) { nodes { id } pageInfo { hasNextPage endCursor } } } }`, variables: {id: issueId, after}}});
+      checkRateLimit(response);
       if (response.status === 200 && response.data.errors?.length && response.data.errors.every(e => missingResource(e, 'issue') && e.path?.[0] === 'issue')) return new Map();
       if (response.status !== 200 || response.data.errors?.length || !response.data.data) throw new Error('Linear history access failed');
       const data = response.data.data;
@@ -150,6 +162,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
       offset = end;
       const query = `query OpenCrawlAccess(${batch.map((_, i) => `$id${i}: String!`).join(', ')}) { ${batch.map((item, i) => `r${i}: ${fields[item.kind].query}(id: $id${i}) { ${fields[item.kind].select} }`).join(' ')} }`;
       const response = await request<GraphResponse<Record<string, Row | null>>>({endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'}, body: {query, variables}});
+      checkRateLimit(response);
       if (response.status !== 200) throw new Error('Linear access failed');
       if (response.data.errors?.length) {
         // A deleted non-null singular field can null the entire batch. Retry only
@@ -176,40 +189,50 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
     for (const [id, wanted] of histories) for (const [key, value] of await history(id, wanted)) result.set(key, value);
     return result;
   }
+  async function read({endpoint, method, query = {}, headers = {}, body}: ProxyRequest): Promise<ProxyResponse<unknown>> {
+    const input = row(body), stream = linearQueryStream(input.query), variables = row(input.variables);
+    if (endpoint !== LINEAR_API || method !== 'POST' || Object.keys(query).length || Object.keys(headers).length || !stream ||
+      Object.keys(input).some(key => !['query', 'variables'].includes(key)) || Object.keys(variables).some(key => !['after', 'filter', 'orderBy', 'issueId'].includes(key))) throw new Error('Unsupported Linear source request');
+    if (variables.after != null && (typeof variables.after !== 'string' || variables.after.length > 2000)) throw new Error('Invalid Linear cursor');
+    if (variables.orderBy != null && variables.orderBy !== 'updatedAt') throw new Error('Invalid Linear ordering');
+    if (variables.issueId !== undefined) {if (stream !== 'issue_history') throw new Error('Invalid Linear partition'); linearId(variables.issueId);}
+    if (variables.filter !== undefined) {
+      const filter = row(variables.filter), updated = row(filter.updatedAt);
+      if (Object.keys(filter).length !== 1 || Object.keys(updated).length !== 1 || typeof updated.gte !== 'string' || !Number.isFinite(Date.parse(updated.gte))) throw new Error('Invalid Linear incremental cursor');
+    }
+    await organization();
+    const response = await request<GraphResponse<unknown>>({endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'}, body});
+    checkRateLimit(response);
+    // Upstream must see errors as failures even when Linear also returns partial data.
+    if (response.data?.errors?.length) return {...response, data: {...response.data, data: null}};
+    if(response.status===200){
+      const path=linearRecordPath(stream),last=path.pop()!;
+      let container:Row=row(response.data);
+      for(const part of path)container=row(container[part]);
+      const nodes=container[last];
+      if(!Array.isArray(nodes)||nodes.length>250)throw new Error('Invalid Linear source page');
+      const identities=nodes.map(value=>{
+        const id=row(value).id;linearId(id);
+        return stream==='issue_history'?`issue_history:${variables.issueId}:${id}`:`${LINEAR_KINDS[stream]}:${id}`;
+      });
+      const allowed=await describeMany(identities);
+      // Preserve the original cursor even when every row is excluded.
+      container[last]=nodes.filter((_,i)=>allowed.has(identities[i]));
+    }
+    return response;
+  }
   return {
     describeMany,
     async inspect(sourceId: string) {return (await describeMany([sourceId])).has(sourceId);},
     /** Only the exact read operations shipped by upstream may use a source capability. */
-    async read({endpoint, method, query = {}, headers = {}, body}: ProxyRequest): Promise<ProxyResponse<unknown>> {
-      const input = row(body), stream = linearQueryStream(input.query), variables = row(input.variables);
-      if (endpoint !== LINEAR_API || method !== 'POST' || Object.keys(query).length || Object.keys(headers).length || !stream ||
-        Object.keys(input).some(key => !['query', 'variables'].includes(key)) || Object.keys(variables).some(key => !['after', 'filter', 'orderBy', 'issueId'].includes(key))) throw new Error('Unsupported Linear source request');
-      if (variables.after != null && (typeof variables.after !== 'string' || variables.after.length > 2000)) throw new Error('Invalid Linear cursor');
-      if (variables.orderBy != null && variables.orderBy !== 'updatedAt') throw new Error('Invalid Linear ordering');
-      if (variables.issueId !== undefined) {if (stream !== 'issue_history') throw new Error('Invalid Linear partition'); linearId(variables.issueId);}
-      if (variables.filter !== undefined) {
-        const filter = row(variables.filter), updated = row(filter.updatedAt);
-        if (Object.keys(filter).length !== 1 || Object.keys(updated).length !== 1 || typeof updated.gte !== 'string' || !Number.isFinite(Date.parse(updated.gte))) throw new Error('Invalid Linear incremental cursor');
+    async read(input: ProxyRequest): Promise<ProxyResponse<unknown>> {
+      try {
+        return await read(input);
+      } catch (error) {
+        if (!(error instanceof LinearRateLimit)) throw error;
+        // Throttled reads must discard the entire page, including partial provider data.
+        return {status: 429, headers: error.headers, data: {data: null, errors: [{message: error.message, extensions: {code: 'RATELIMITED'}}]}};
       }
-      await organization();
-      const response = await request<GraphResponse<unknown>>({endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'}, body});
-      // Upstream must see errors as failures even when Linear also returns partial data.
-      if (response.data?.errors?.length) return {...response, data: {...response.data, data: null}};
-      if(response.status===200){
-        const path=linearRecordPath(stream),last=path.pop()!;
-        let container:Row=row(response.data);
-        for(const part of path)container=row(container[part]);
-        const nodes=container[last];
-        if(!Array.isArray(nodes)||nodes.length>250)throw new Error('Invalid Linear source page');
-        const identities=nodes.map(value=>{
-          const id=row(value).id;linearId(id);
-          return stream==='issue_history'?`issue_history:${variables.issueId}:${id}`:`${LINEAR_KINDS[stream]}:${id}`;
-        });
-        const allowed=await describeMany(identities);
-        // Preserve the original cursor even when every row is excluded.
-        container[last]=nodes.filter((_,i)=>allowed.has(identities[i]));
-      }
-      return response;
     },
   };
 }

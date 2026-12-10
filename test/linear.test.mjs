@@ -148,6 +148,38 @@ test('source transport permits only upstream reads, rejects partial data and pre
   f.state.errors=true;await assert.rejects(f.access.read(input),/read failed/);
 });
 
+test('throttled Linear source and permission reads return no rows and preserve only retry headers', async t => {
+  for (const [targetQuery, stream] of [
+    ['OpenCrawlOrganization', 'issues'],
+    ['OpenCrawlAccess', 'issues'],
+    ['OpenCrawlHistoryAccess', 'issue_history'],
+    [queryFor('issues'), 'issues'],
+  ]) {
+    for (const status of [429, 200]) await t.test(`${targetQuery === queryFor('issues') ? 'source page' : targetQuery} with HTTP ${status}`, async () => {
+      const f = fixture();
+      let throttled = 0;
+      const access = createLinearAccess({tenantId, connectionId, workspaceId, request: async input => {
+        if (!input.body.query.includes(targetQuery)) return f.request(input);
+        throttled++;
+        return {
+          status,
+          headers: {'Retry-After': '60', 'X-RateLimit-Requests-Reset': '1800000000', 'Set-Cookie': 'private', Authorization: 'private'},
+          data: status === 429 ? null : {data: {privateRow: true}, errors: [
+            {message: 'provider detail', extensions: {code: 'ENTITY_NOT_FOUND'}},
+            {extensions: {code: 'RATELIMITED'}},
+          ]},
+        };
+      }});
+      const variables = stream === 'issue_history' ? {issueId} : {};
+      const result = await access.read({endpoint: LINEAR_API, method: 'POST', body: {query: queryFor(stream), variables}});
+      assert.equal(throttled, 1);
+      assert.equal(result.status, 429);
+      assert.deepEqual(result.headers, {'Retry-After': '60', 'X-RateLimit-Requests-Reset': '1800000000'});
+      assert.deepEqual(result.data, {data: null, errors: [{message: 'Linear rate limit exceeded', extensions: {code: 'RATELIMITED'}}]});
+    });
+  }
+});
+
 test('source capabilities cannot cross connections or survive disconnect',async()=>{
   const f=fixture(),active={...record};
   const oauth=createComposioOAuth({apiKey:'operator-key',organizationId:tenantId,proxyUrl:'https://operator.example',proxyKey:Buffer.alloc(32,3),registry:{list:async()=>[active]},fetch:async(url,options)=>{
