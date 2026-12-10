@@ -345,10 +345,10 @@ test('history access retains separate cursors, drops revoked results and retries
     if(ids.includes(missing))return {status:200,data:{errors:[{path:['r2'],extensions:{code:'ENTITY_NOT_FOUND'}}],data:null}};
     const data={organization:{id:workspaceId}};
     for(const [i,id] of ids.entries()){
-      const next=v['after'+i],privateNow=id===first&&next!==null;
-      if(next!==null)assert.equal(next,'after-'+id);
+      const full=input.body.query.includes('history(first: 250,'),privateNow=id===first&&full;
+      assert.equal(v['after'+i],null);
       data['r'+i]={...base.state.rows.issues,id,team:{...base.state.rows.teams,visibility:privateNow?'private':'public'},history:{
-        nodes:[{id:next===null?a:b}],pageInfo:{hasNextPage:next===null,endCursor:'after-'+id}}};
+        nodes:full?[{id:a},{id:b}]:[{id:a}],pageInfo:{hasNextPage:!full,endCursor:'after-'+id}}};
     }
     return {status:200,data:{data}};
   }});
@@ -416,14 +416,14 @@ test('deep Linear histories use independent cursors in groups of at most five',a
     const {query,variables}=input.body;
     if(query.includes('OpenCrawlOrganization'))return base.request(input);
     const ids=Object.keys(variables).filter(k=>/^id\d+$/.test(k)).map(k=>variables[k]);
-    const initial=variables.after0===null, data={organization:{id:workspaceId}}, sizes=[];
+    const initial=query.includes('history(first: 12,'), data={organization:{id:workspaceId}}, sizes=[];
     assert.ok(ids.length<=(initial?20:5));
     for(const [i,id] of ids.entries()){
       const last=String(variables['after'+i]).startsWith('deep-');
-      const size=initial?12:last?250:32;
+      const size=initial?12:250;
       sizes.push(size);
       assert.ok(query.includes(`history(first: ${size}, after: $after${i}, includeArchived: true)`));
-      assert.equal(variables['after'+i],initial?null:(last?'deep-':'next-')+id);
+      assert.equal(variables['after'+i],last?'deep-'+id:null);
       data['r'+i]={...base.state.rows.issues,id,history:{nodes:last?[{id:child}]:[],
         pageInfo:{hasNextPage:!last,endCursor:last?null:(initial?'next-':'deep-')+id}}};
     }
@@ -434,7 +434,21 @@ test('deep Linear histories use independent cursors in groups of at most five',a
   const ids=parents.map(id=>`issue_history:${id}:${child}`);
   assert.deepEqual(new Set((await access.describeMany(ids)).keys()),new Set(ids));
   assert.deepEqual(calls.slice(0,2).map(sizes=>sizes.length),[20,3]);
-  for(const size of [12,32,250])assert.equal(calls.flat().filter(n=>n===size).length,23);
+  assert.equal(calls.flat().filter(n=>n===12).length,23);
+  assert.equal(calls.flat().filter(n=>n===250).length,46);
+});
+
+test('history grants survive regrouping when a shallow cursor skips IDs, and use fresh membership on restart',async()=>{
+  const base=fixture(),children=Array.from({length:14},(_,i)=>uuid(900+i));
+  const sources=children.map(id=>`issue_history:${issueId}:${id}`);
+  const access=createLinearAccess({tenantId,connectionId,workspaceId,request:async({body:{query,variables}})=>{
+    const shallow=query.includes('history(first: 12,'),after=variables.after0;
+    const ids=shallow?children.slice(0,12):after===null?children.slice(1):[];
+    return {status:200,data:{data:{organization:{id:workspaceId},r0:{...base.state.rows.issues,
+      history:{nodes:ids.map(id=>({id})),pageInfo:{hasNextPage:shallow,endCursor:'shallow-cursor'}}}}}};
+  }});
+  assert.deepEqual([...(await access.describeMany(sources)).keys()],sources.slice(1));
+  for(const id of sources.slice(12))assert.equal(await access.inspect(id),true);
 });
 
 test('shallow Linear source histories preserve complete pages and recheck truncated pages',async()=>{

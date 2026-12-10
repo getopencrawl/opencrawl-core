@@ -143,16 +143,17 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
     const parents = [...histories].map(([id, wanted]) => ({
       id, wanted, found: new Map<string, LinearContext>(), seen: new Set<string>(), after: null as string | null,
     }));
-    // First pages cover most issues in one read. Larger continuation pages
-    // keep deep histories bounded to five parents and 1,250 history IDs per request.
+    // The small probe handles short issues. Linear can skip history IDs when a
+    // shallow cursor is reused with a different page size. Start long scans
+    // at the beginning and keep their page size independent of the input batch.
     const continuations: typeof parents = [];
     while (parents.length || continuations.length) {
       const firstPage = parents.length > 0;
       const queue = firstPage ? parents : continuations;
       const batch = queue.splice(0, firstPage ? 20 : 5);
       const vars = batch.map((_, i) => `$id${i}: String!, $after${i}: String`);
-      const pageSizes = batch.map(parent => firstPage ? Math.max(12, parent.wanted.size) : parent.seen.size === 1 ? 32 : 250);
-      const fields = batch.map((_, i) => `r${i}: issue(id: $id${i}) { ${issueFields} history(first: ${pageSizes[i]}, after: $after${i}, includeArchived: true) { nodes { id } pageInfo { hasNextPage endCursor } } }`);
+      const pageSize = firstPage ? 12 : 250;
+      const fields = batch.map((_, i) => `r${i}: issue(id: $id${i}) { ${issueFields} history(first: ${pageSize}, after: $after${i}, includeArchived: true) { nodes { id } pageInfo { hasNextPage endCursor } } }`);
       const variables = Object.fromEntries(batch.flatMap((p, i) => [[`id${i}`, p.id], [`after${i}`, p.after]]));
       const response = await request<GraphResponse<Record<string, Row | null>>>({
         endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -181,7 +182,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
         if (!Object.hasOwn(data, alias) || (issue && issue.id !== parent.id)) throw new Error('Incomplete Linear history access response');
         if (!issue || !publicIssue(issue)) continue;
         const h = row(issue.history), info = row(h.pageInfo);
-        if (!Array.isArray(h.nodes) || h.nodes.length > pageSizes[i]! || typeof info.hasNextPage !== 'boolean') throw new Error('Invalid Linear history access');
+        if (!Array.isArray(h.nodes) || h.nodes.length > pageSize || typeof info.hasNextPage !== 'boolean') throw new Error('Invalid Linear history access');
         for (const entry of h.nodes) {
           const id = name(row(entry).id);
           if (parent.wanted.has(id)) parent.found.set(id, context(issue));
@@ -192,6 +193,11 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
         }
         const next = name(info.endCursor);
         if (!next || parent.seen.has(next)) throw new Error('Linear history pagination did not advance');
+        if (firstPage) {
+          parent.found.clear();
+          continuations.push(parent);
+          continue;
+        }
         if (parent.seen.size >= 1000) throw new Error('Linear history access exceeded its bound');
         parent.seen.add(next);
         parent.after = next;
