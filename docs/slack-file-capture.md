@@ -106,7 +106,9 @@ Limits are explicit failures: 20 MiB source files, 1,000 PDF pages, 16 MiB extra
 text, and 20,000 extracted parts. Parsing uses a disposable worker thread with a
 60-second timeout and V8 heap limits; it is not a security sandbox. Unsupported,
 corrupt, encrypted/unreadable or oversized documents never receive a successful
-index receipt. A PDF without an accessible text layer has `no-text-layer` status;
+index receipt. The indexing activity reports a recognized unsupported format after
+one attempt. A later indexing pass can reconsider the retained source when parser
+support changes. A PDF without an accessible text layer has `no-text-layer` status;
 that does not assert it is visually blank. No OCR is attempted.
 
 Text chunks have exact source-part offsets and bounded overlap. Reconstructing

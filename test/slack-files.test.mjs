@@ -3,6 +3,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
+import {MockActivityEnvironment} from '@temporalio/testing';
+import {connectorActivities} from '../dist/src/connectors/temporal/worker.mjs';
 import {normalizeSlackFile,textChunks} from '../dist/src/connectors/slack-files.mjs';
 import {createConnectorPipeline} from '../dist/src/connectors/pipeline.mjs';
 import {createConnectorSearch} from '../dist/src/connectors/search.mjs';
@@ -34,6 +36,23 @@ test('file content references reject foreign scope, corruption, lossy records, a
  await assert.rejects(normalizeSlackFile(binding,f.envelope,key,{store:{get:async()=>Buffer.alloc(f.envelope._airbyte_data.content_bytes)}}),/checksum/);
  const unsupported=fixture('binary\x00control');unsupported.envelope._airbyte_data.media_type='application/octet-stream';
  await assert.rejects(normalizeSlackFile(binding,unsupported.envelope,key,{store:unsupported.store}),/extraction failed/);
+});
+test('durable Slack indexing retains unsupported originals and keeps storage failures retryable',async()=>{
+ const f=fixture(Buffer.from([0x50,0x4b,0x03,0x04,0xff])), original=f.objects.get(f.envelope._airbyte_data.content_key);
+ const env=new MockActivityEnvironment(), writes=[];
+ const search={identity:'slack-format-test',ensureIndex:async()=>{},putDocuments:async(_principal,_binding,batch)=>writes.push(...batch)};
+ const activity=connectorActivities({resolve:async()=>({binding,search,store:f.store})}).processObject;
+ for(const mediaType of ['application/zip','application/vnd.openxmlformats-officedocument.wordprocessingml.document','application/octet-stream']){
+   f.envelope._airbyte_data.media_type=mediaType;
+   f.objects.set(key,gzipSync(JSON.stringify(f.envelope)+'\n'));
+   await assert.rejects(env.run(activity,{key}),error=>error.type==='InvalidConnectorInput'&&error.nonRetryable===true&&error.message.includes('unsupported format'));
+   assert.equal(f.objects.has(receiptKey(binding,search.identity,key)),false);
+   assert.deepEqual(f.objects.get(f.envelope._airbyte_data.content_key),original);
+ }
+ assert.deepEqual(writes,[]);
+ const get=f.store.get;
+ f.store.get=async k=>{if(k===f.envelope._airbyte_data.content_key)throw new Error('temporary object store failure');return get(k);};
+ await assert.rejects(env.run(activity,{key}),error=>error.message==='temporary object store failure'&&!error.nonRetryable);
 });
 test('failed chunk writes never publish a manifest or receipt; retry publishes all chunks first',async()=>{
  const f=fixture();let fail=true;const writes=[];
