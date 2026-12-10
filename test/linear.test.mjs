@@ -53,7 +53,7 @@ function fixture(){
       }
       return {status:200,data:errors.length?{data:null,errors}:{data}};
     }
-    if(query.includes('OpenCrawlHistoryAccess'))return {status:200,data:{data:{issue:{...issue,history:{nodes:[{id:rows.issue_history.id}],pageInfo:{hasNextPage:false}}}}}};
+    if(query.includes('OpenCrawlHistoryAccess'))return {status:200,data:{data:{r0:{...issue,history:{nodes:[{id:rows.issue_history.id}],pageInfo:{hasNextPage:false}}}}}};
     const stream=linearQueryStream(query);assert.ok(stream,'unexpected query '+query);
     const data={},path=linearRecordPath(stream);let current=data;
     for(const part of path.slice(0,-1))current=current[part]??={};
@@ -261,4 +261,66 @@ for(const engine of ['sqlite','opensearch'])test(`${engine}: upstream records th
   assert.equal((await search.search(principal,[binding],{id:users[100].id})).hits.length,0);
   assert.equal((await search.search(principal,[binding],{id:users[99].id})).hits.length,1);
   active.status='disconnected';await assert.rejects(workspace.fetch(principal,{id:found.id}));
+});
+
+test('history access checks twenty parents in four bounded requests and keeps child IDs scoped to their parent', async () => {
+  const base = fixture(), parents = Array.from({length:20}, (_, i) => uuid(300+i)), shared = uuid(500), excluded = uuid(501);
+  const counts = [];
+  const access = createLinearAccess({tenantId,connectionId,workspaceId,request: async input => {
+    if (input.body.query.includes('OpenCrawlOrganization')) return base.request(input);
+    const {query,variables} = input.body, ids = Object.keys(variables).filter(k=>/^id\d+$/.test(k));
+    counts.push(ids.length);
+    const data = {};
+    for (let i=0;i<ids.length;i++) {
+      assert.ok(query.includes(`r${i}: issue(id: $id${i})`));
+      assert.ok(query.includes(`history(first: 250, after: $after${i}, includeArchived: true)`));
+      const id=variables['id'+i];
+      const visible=id!==parents[0], organization=id===parents[1]?uuid(999):workspaceId;
+      data['r'+i]={...base.state.rows.issues,id,team:{...base.state.rows.teams,visibility:visible?'public':'private',organization:{id:organization}},
+        history:{nodes:[{id:shared}],pageInfo:{hasNextPage:false}}};
+    }
+    return {status:200,data:{data}};
+  }});
+  const sources=parents.flatMap(id=>[shared,excluded].map(child=>`issue_history:${id}:${child}`));
+  const result=await access.describeMany(sources);
+  assert.deepEqual(counts,[5,5,5,5]);
+  assert.deepEqual([...result.keys()],parents.slice(2).map(id=>`issue_history:${id}:${shared}`));
+  assert.equal(base.calls.length,1);
+});
+
+test('history access retains separate cursors, drops revoked results and retries unaffected aliases after a missing parent',async()=>{
+  const base=fixture(),[first,second,missing]=[601,602,603].map(uuid),[a,b]=[604,605].map(uuid);
+  const seen=[];
+  const access=createLinearAccess({tenantId,connectionId,workspaceId,request:async input=>{
+    if(input.body.query.includes('OpenCrawlOrganization'))return base.request(input);
+    const v=input.body.variables;
+    const ids=Object.keys(v).filter(k=>/^id\d+$/.test(k)).map(k=>v[k]);
+    seen.push(ids);
+    if(ids.includes(missing))return {status:200,data:{errors:[{path:['r2'],extensions:{code:'ENTITY_NOT_FOUND'}}],data:null}};
+    const data={};
+    for(const [i,id] of ids.entries()){
+      const next=v['after'+i],privateNow=id===first&&next!==null;
+      if(next!==null)assert.equal(next,'after-'+id);
+      data['r'+i]={...base.state.rows.issues,id,team:{...base.state.rows.teams,visibility:privateNow?'private':'public'},history:{
+        nodes:[{id:next===null?a:b}],pageInfo:{hasNextPage:next===null,endCursor:'after-'+id}}};
+    }
+    return {status:200,data:{data}};
+  }});
+  const sources=[first,second,missing].flatMap(id=>[a,b].map(child=>`issue_history:${id}:${child}`));
+  assert.deepEqual([...(await access.describeMany(sources)).keys()],[a,b].map(child=>`issue_history:${second}:${child}`));
+  assert.deepEqual(seen,[[first,second,missing],[first,second],[first,second]]);
+});
+
+test('history access fails on incomplete, misbound, nested, and cycling provider responses',async()=>{
+  const base=fixture(),wanted=`issue_history:${issueId}:${uuid(701)}`;
+  for(const [response,expected] of [
+    [{data:{}},/Incomplete/],
+    [{data:{r0:{...base.state.rows.issues,id:uuid(700)}}},/Incomplete/],
+    [{data:null,errors:[{path:['r0','history'],extensions:{code:'ENTITY_NOT_FOUND'}}]},/history access failed/],
+    [{data:null,errors:[{path:['r9'],extensions:{code:'ENTITY_NOT_FOUND'}}]},/history access failed/],
+    [{data:{r0:{...base.state.rows.issues,history:{nodes:[],pageInfo:{hasNextPage:true,endCursor:'repeat'}}}}},/did not advance/],
+  ]){
+    const access=createLinearAccess({tenantId,connectionId,workspaceId,request:async input=>input.body.query.includes('OpenCrawlOrganization')?base.request(input):{status:200,data:response}});
+    await assert.rejects(access.describeMany([wanted]),expected);
+  }
 });

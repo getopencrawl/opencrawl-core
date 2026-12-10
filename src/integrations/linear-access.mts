@@ -123,24 +123,63 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
     linearId(id); if (historyId !== undefined) linearId(historyId);
     return {kind, id, historyId};
   }
-  async function history(issueId: string, wanted: Set<string>): Promise<Map<string, LinearContext>> {
-    const result = new Map<string, LinearContext>(), seen = new Set<string>();
-    let after: string | null = null;
-    for (let page = 0; page < 1000; page++) {
-      const response = await request<GraphResponse<{issue: Row}>>({endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'}, body: {query: `query OpenCrawlHistoryAccess($id: String!, $after: String) { issue(id: $id) { ${issueFields} history(first: 250, after: $after, includeArchived: true) { nodes { id } pageInfo { hasNextPage endCursor } } } }`, variables: {id: issueId, after}}});
-      checkRateLimit(response);
-      if (response.status === 200 && response.data.errors?.length && response.data.errors.every(e => missingResource(e, 'issue') && e.path?.[0] === 'issue')) return new Map();
-      if (response.status !== 200 || response.data.errors?.length || !response.data.data) throw new Error('Linear history access failed');
-      const data = response.data.data;
-      if (!publicIssue(data.issue)) return new Map();
-      const h = row(data.issue.history), info = row(h.pageInfo);
-      if (!Array.isArray(h.nodes) || typeof info.hasNextPage !== 'boolean') throw new Error('Invalid Linear history access');
-      for (const entry of h.nodes) {const id = name(row(entry).id); if (wanted.has(id)) result.set(`issue_history:${issueId}:${id}`, context(data.issue));}
-      if (!info.hasNextPage || result.size === wanted.size) return result;
-      const next = name(info.endCursor); if (!next || seen.has(next)) throw new Error('Linear history pagination did not advance');
-      seen.add(next); after = next;
+  async function describeHistories(histories: Map<string, Set<string>>, result: Map<string, LinearContext>) {
+    const parents = [...histories].map(([id, wanted]) => ({
+      id, wanted, found: new Map<string, LinearContext>(), seen: new Set<string>(), after: null as string | null,
+    }));
+    // Limit each response to five pages of 250 history IDs. Each parent owns its
+    // cursor and live visibility decision, including when later pages revoke it.
+    for (let offset = 0; offset < parents.length; offset += 5) {
+      let pending = parents.slice(offset, offset + 5);
+      while (pending.length) {
+        const vars = pending.map((_, i) => `$id${i}: String!, $after${i}: String`);
+        const fields = pending.map((_, i) => `r${i}: issue(id: $id${i}) { ${issueFields} history(first: 250, after: $after${i}, includeArchived: true) { nodes { id } pageInfo { hasNextPage endCursor } } }`);
+        const variables = Object.fromEntries(pending.flatMap((p, i) => [[`id${i}`, p.id], [`after${i}`, p.after]]));
+        const response = await request<GraphResponse<Record<string, Row | null>>>({
+          endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: {query: `query OpenCrawlHistoryAccess(${vars.join(', ')}) { ${fields.join(' ')} }`, variables},
+        });
+        checkRateLimit(response);
+        if (response.status !== 200) throw new Error('Linear history access failed');
+        if (response.data.errors?.length) {
+          const aliases = new Set(pending.map((_, i) => 'r' + i));
+          const missing = new Set<string>();
+          for (const error of response.data.errors) {
+            const alias = error.path?.[0];
+            if (error.path?.length !== 1 || typeof alias !== 'string' || !aliases.has(alias) || !missingResource(error, 'issue')) throw new Error('Linear history access failed');
+            missing.add(alias);
+          }
+          // A missing non-null issue can null the entire GraphQL response.
+          pending = pending.filter((_, i) => !missing.has('r' + i));
+          continue;
+        }
+        const data = response.data.data;
+        if (!data) throw new Error('Incomplete Linear history access response');
+        const nextPage: typeof pending = [];
+        for (const [i, parent] of pending.entries()) {
+          const alias = 'r' + i, issue = data[alias];
+          if (!Object.hasOwn(data, alias) || (issue && issue.id !== parent.id)) throw new Error('Incomplete Linear history access response');
+          if (!issue || !publicIssue(issue)) continue;
+          const h = row(issue.history), info = row(h.pageInfo);
+          if (!Array.isArray(h.nodes) || typeof info.hasNextPage !== 'boolean') throw new Error('Invalid Linear history access');
+          for (const entry of h.nodes) {
+            const id = name(row(entry).id);
+            if (parent.wanted.has(id)) parent.found.set(id, context(issue));
+          }
+          if (!info.hasNextPage || parent.found.size === parent.wanted.size) {
+            for (const [id, value] of parent.found) result.set(`issue_history:${parent.id}:${id}`, value);
+            continue;
+          }
+          const next = name(info.endCursor);
+          if (!next || parent.seen.has(next)) throw new Error('Linear history pagination did not advance');
+          if (parent.seen.size >= 999) throw new Error('Linear history access exceeded its bound');
+          parent.seen.add(next);
+          parent.after = next;
+          nextPage.push(parent);
+        }
+        pending = nextPage;
+      }
     }
-    throw new Error('Linear history access exceeded its bound');
   }
   async function describeMany(sourceIds: string[]): Promise<Map<string, LinearContext>> {
     if (sourceIds.length > 100) throw new Error('Linear access batch exceeds 100');
@@ -186,7 +225,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
         if (value?.id === item.id && allowed(item.kind, value)) result.set(item.sourceId, context(value));
       }
     }
-    for (const [id, wanted] of histories) for (const [key, value] of await history(id, wanted)) result.set(key, value);
+    await describeHistories(histories, result);
     return result;
   }
   async function read({endpoint, method, query = {}, headers = {}, body}: ProxyRequest): Promise<ProxyResponse<unknown>> {
