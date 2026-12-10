@@ -114,7 +114,7 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
           if (binding.provider !== 'slack' && !normalized.document.parentId && batch.some(d => d.document.parentId)) await flush();
           batch.push(normalized); batchBytes += bytes;
         }
-      }, {heartbeat, maxExpanded: (binding.provider === 'github' ? 2 : 1) * 1024 * 1024 * 1024});
+      }, {heartbeat, source: {provider: binding.provider, stream}});
       await flush();
       await flushLinear();
       await active();

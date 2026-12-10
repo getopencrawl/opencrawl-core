@@ -96,7 +96,8 @@ test('GitHub allowlist indexes every agreed species including both review schema
   const common = {repository: 'team/repo', updated_at: date, files: [{patch: 'SECRETDIFF', content: 'SECRETCODE'}], diff_hunk: 'SECRETHUNK'};
   for (const [stream, record] of Object.entries({
     commits: {sha: 'abcdef', message: 'Commit pineapple', committer_date: date},
-    pull_requests: {number: 7, title: 'Pull request', body: 'Reasoning', reviews: [{databaseId: 1, id: 'graph-id', body: 'Review one', state: 'APPROVED'}, {id: 2, body: 'Review two', user: {login: 'Ada'}}]},
+    pull_requests: {number: 7, title: 'Pull request', body: 'Reasoning', files: [{patch: 'SECRETDIFF' + 'x'.repeat(17 * 1024 ** 2)}],
+      reviews: [{databaseId: 1, id: 'graph-id', body: 'Review one', state: 'APPROVED'}, {id: 2, body: 'Review two', user: {login: 'Ada'}}]},
     issues: {number: 8, title: 'Bug', body: 'Issue body'}, issue_comments: {id: 11, body: 'Conversation'},
     review_comments: {id: 12, body: 'Inline reasoning'}, commit_comments: {id: 13, body: 'Commit comment'}, releases: {id: 14, tag_name: 'v1', body: 'Release notes'},
   })) h.raw(stream, [{...common, ...record}]);

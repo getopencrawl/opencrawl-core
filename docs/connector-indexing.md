@@ -63,8 +63,13 @@ Raw objects use:
 Objects must be immutable. A successful receipt is per tenant, connection, raw key,
 pipeline version and index target. Receipts are written after every bulk item
 succeeds. Do not overwrite raw files; deliver corrections under new keys.
-The reader streams gzip, bounds compressed objects to 256 MiB, expanded objects
-to 1 GiB, lines to 2 MiB and message text to 256 KiB. Oversized, malformed or lossy
+The reader streams gzip and accepts compressed objects up to 256 MiB. The
+expanded limit is 2 GiB for GitHub and 1 GiB for other providers. Each JSONL
+record can use up to 16 MiB. A GitHub pull request can use up to 32 MiB when
+its changed-file list accounts for the extra bytes. The reader validates the
+whole record and keeps its summaries and reviews within the usual 16 MiB
+limit. The receipt covers the original compressed object. Message text is
+limited to 256 KiB. Oversized, malformed or lossy
 Airbyte records fail visibly and retain no success receipt. Already-written
 records are safe to replay. Content is never placed in Temporal history.
 
