@@ -4,7 +4,7 @@ import type {FileCaptureOptions, CaptureRun, ReferenceRun, CaptureStepResult} fr
 import type {ConnectorSegmentInput} from '../workflow.mjs';
 export interface ConnectionReference {tenantId: string; connectionId: string}
 export interface ResolvedConnector extends PipelineOptions {search: ConnectorSearch & {ensureIndex(): Promise<unknown>}}
-export type ConnectorActivityInput = ConnectorSegmentInput & ConnectionReference;
+export type ConnectorActivityInput = ConnectorSegmentInput & ConnectionReference & {generation?: string};
 export interface ConnectorActivityOptions {resolve: (input: ConnectorActivityInput) => Promise<ResolvedConnector>}
 export interface WorkerConnectionOptions {address: string; namespace: string; taskQueue: string; bundlePath: string; connectionOptions?: NativeConnectionOptions}
 export interface ConnectorWorkerOptions extends WorkerConnectionOptions, ConnectorActivityOptions {maxConcurrentActivityTaskExecutions?: number}
