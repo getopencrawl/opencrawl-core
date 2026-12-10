@@ -8,6 +8,7 @@ export {connectorMaintenance, type ConnectorMaintenance, type ConnectorJob, type
 import {fileURLToPath} from 'node:url';
 import {writeFile} from 'node:fs/promises';
 import {createConnectorPipeline} from '../pipeline.mjs';
+import {LinearRateLimit} from '../../integrations/linear-access.mjs';
 export {buildCountWorkflows,createCountWorker} from './count-worker.mjs';
 import {SourcePaginationError, assertSourcePaginationInput, assertSourcePaginationPage} from '../workflow.mjs';
 
@@ -43,6 +44,10 @@ export function connectorActivities({resolve}: ConnectorActivityOptions) {
       if (action === 'listPage') assertSourcePaginationPage(result);
       return result;
     } catch (error) {
+      if (error instanceof LinearRateLimit) {
+        throw ApplicationFailure.create({message: 'Linear indexing rate limited', type: 'LinearRateLimited',
+          nextRetryDelay: error.retryAfterMs(), cause: error});
+      }
       if (error instanceof SourcePaginationError) throw ApplicationFailure.nonRetryable(error.message, 'SourcePaginationFailed');
       if (errorMetadata(error).permanent) throw ApplicationFailure.nonRetryable(errorMetadata(error).message || 'Invalid connector input', 'InvalidConnectorInput');
       throw error;

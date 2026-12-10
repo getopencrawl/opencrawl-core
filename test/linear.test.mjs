@@ -318,7 +318,7 @@ test('history access checks twenty parents in one bounded request and keeps chil
     const data = {};
     for (let i=0;i<ids.length;i++) {
       assert.ok(query.includes(`r${i}: issue(id: $id${i})`));
-      assert.ok(query.includes(`history(first: 32, after: $after${i}, includeArchived: true)`));
+      assert.ok(query.includes(`history(first: 12, after: $after${i}, includeArchived: true)`));
       const id=variables['id'+i];
       const visible=id!==parents[0], organization=id===parents[1]?uuid(999):workspaceId;
       data['r'+i]={...base.state.rows.issues,id,team:{...base.state.rows.teams,visibility:visible?'public':'private',organization:{id:organization}},
@@ -415,20 +415,54 @@ test('deep Linear histories use independent cursors in groups of at most five',a
     const {query,variables}=input.body;
     if(query.includes('OpenCrawlOrganization'))return base.request(input);
     const ids=Object.keys(variables).filter(k=>/^id\d+$/.test(k)).map(k=>variables[k]);
-    const initial=variables.after0===null, size=initial?32:250, data={};
-    calls.push([size,ids.length]);
-    assert.ok(size*ids.length<=1250);
+    const initial=variables.after0===null, data={}, sizes=[];
+    assert.ok(ids.length<=(initial?20:5));
     for(const [i,id] of ids.entries()){
+      const last=String(variables['after'+i]).startsWith('deep-');
+      const size=initial?12:last?250:32;
+      sizes.push(size);
       assert.ok(query.includes(`history(first: ${size}, after: $after${i}, includeArchived: true)`));
-      assert.equal(variables['after'+i],initial?null:'next-'+id);
-      data['r'+i]={...base.state.rows.issues,id,history:{nodes:initial?[]:[{id:child}],
-        pageInfo:{hasNextPage:initial,endCursor:initial?'next-'+id:null}}};
+      assert.equal(variables['after'+i],initial?null:(last?'deep-':'next-')+id);
+      data['r'+i]={...base.state.rows.issues,id,history:{nodes:last?[{id:child}]:[],
+        pageInfo:{hasNextPage:!last,endCursor:last?null:(initial?'next-':'deep-')+id}}};
     }
+    assert.ok(sizes.reduce((sum,n)=>sum+n,0)<=1250);
+    calls.push(sizes);
     return {status:200,data:{data}};
   }});
   const ids=parents.map(id=>`issue_history:${id}:${child}`);
-  assert.deepEqual([...(await access.describeMany(ids)).keys()],ids);
-  assert.deepEqual(calls,[[32,20],[32,3],[250,5],[250,5],[250,5],[250,5],[250,3]]);
+  assert.deepEqual(new Set((await access.describeMany(ids)).keys()),new Set(ids));
+  assert.deepEqual(calls.slice(0,2).map(sizes=>sizes.length),[20,3]);
+  for(const size of [12,32,250])assert.equal(calls.flat().filter(n=>n===size).length,23);
+});
+
+test('shallow Linear source histories preserve complete pages and recheck truncated pages',async()=>{
+  const f=fixture(), variables={issueId}, input={endpoint:LINEAR_API,method:'POST',body:{query:queryFor('issue_history'),variables}};
+  const sizes=[], short=[{id:uuid(880)}], full=Array.from({length:12},(_,i)=>({id:uuid(880+i)}));
+  let truncated=false, revoke=false, malformed=false, throttle=false;
+  const access=createLinearAccess({tenantId,connectionId,workspaceId,request:async request=>{
+    const {query}=request.body;
+    if(query.includes('OpenCrawlOrganization'))return f.request(request);
+    assert.deepEqual(request.body.variables,variables);
+    const size=Number(/first: (\d+)/.exec(query)[1]);sizes.push(size);
+    const probe=size===8;
+    if(!probe&&throttle)return {status:429,headers:{'Retry-After':'60'},data:null};
+    const allowed=probe||!revoke;
+    return {status:200,data:{data:{issue:{ocScopeId:issueId,ocScopeTrashed:false,
+      ocScopeTeam:{...f.state.rows.teams,visibility:allowed?'public':'private'},
+      history:{nodes:probe?short:full,pageInfo:malformed?{}:{hasNextPage:probe&&truncated,endCursor:probe?'short':'full'}}}}}};
+  }});
+  const history=async()=>(await access.read(input)).data.data.issue.history;
+  assert.deepEqual(await history(),{nodes:short,pageInfo:{hasNextPage:false,endCursor:'short'}});
+  assert.deepEqual(sizes.splice(0),[8]);
+  truncated=true;
+  assert.deepEqual(await history(),{nodes:full,pageInfo:{hasNextPage:false,endCursor:'full'}});
+  assert.deepEqual(sizes.splice(0),[8,50]);
+  revoke=true;assert.deepEqual((await history()).nodes,[]);
+  assert.deepEqual(sizes.splice(0),[8,50]);
+  throttle=true;const denied=await access.read(input);
+  assert.equal(denied.status,429);assert.equal(denied.data.data,null);
+  malformed=true;await assert.rejects(history(),/Invalid Linear issue history page/);
 });
 
 test('Airbyte history pages authorize their own issue and return only the upstream page',async()=>{

@@ -9,8 +9,15 @@ export function linearId(value: unknown): asserts value is string {
 type Row = Record<string, unknown>;
 interface GraphError {message?: string; extensions?: {code?: string}; path?: Array<string | number>}
 interface GraphResponse<T> {data?: T; errors?: GraphError[]}
-class LinearRateLimit extends Error {
+export class LinearRateLimit extends Error {
   constructor(readonly headers: Record<string, string>) { super('Linear rate limit exceeded'); }
+  retryAfterMs(now = Date.now()): number | undefined {
+    const hint = Object.entries(this.headers).find(([name]) => name.toLowerCase() === 'retry-after')?.[1]?.trim();
+    if (!hint) return;
+    const delay = /^\d+(?:\.\d+)?$/.test(hint) ? Math.ceil(Number(hint) * 1000) :
+      /^[A-Za-z]{3}, /.test(hint) ? Date.parse(hint) - now : NaN;
+    return Number.isSafeInteger(delay) && delay > 0 ? delay : undefined;
+  }
 }
 
 function checkRateLimit(response: ProxyResponse<GraphResponse<unknown>>) {
@@ -135,7 +142,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
       const queue = firstPage ? parents : continuations;
       const batch = queue.splice(0, firstPage ? 20 : 5);
       const vars = batch.map((_, i) => `$id${i}: String!, $after${i}: String`);
-      const pageSizes = batch.map(parent => firstPage ? Math.max(32, parent.wanted.size) : 250);
+      const pageSizes = batch.map(parent => firstPage ? Math.max(12, parent.wanted.size) : parent.seen.size === 1 ? 32 : 250);
       const fields = batch.map((_, i) => `r${i}: issue(id: $id${i}) { ${issueFields} history(first: ${pageSizes[i]}, after: $after${i}, includeArchived: true) { nodes { id } pageInfo { hasNextPage endCursor } } }`);
       const variables = Object.fromEntries(batch.flatMap((p, i) => [[`id${i}`, p.id], [`after${i}`, p.after]]));
       const response = await request<GraphResponse<Record<string, Row | null>>>({
@@ -247,10 +254,11 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
   // The allowlisted upstream operation reads issue(id: $issueId).history. GraphQL
   // merges the second selection on that same issue, so the history rows and their
   // parent's visibility come from one provider response on every cursor page.
-  async function readHistoryPage(query: string, variables: Row) {
+  async function readHistoryPage(query: string, variables: Row, size: 8 | 50): Promise<ProxyResponse<unknown>> {
     linearId(variables.issueId);
     const scope = 'issue(id: $issueId) { ocScopeId: id ocScopeTrashed: trashed ocScopeTeam: team { visibility organization { id } } }';
-    const scopedQuery = query.trimEnd().slice(0, -1) + scope + ' }';
+    const pageQuery = size === 8 ? query.replace(/\bfirst:\s+50\b/, 'first: 8') : query;
+    const scopedQuery = pageQuery.trimEnd().slice(0, -1) + scope + ' }';
     const response = await request<GraphResponse<{issue: Row}>>({
       endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'},
       body: {query: scopedQuery, variables},
@@ -260,10 +268,15 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
       return {...response, data: {...response.data, data: null}};
     }
     const issue = row(response.data?.data?.issue), history = row(issue.history);
-    if (issue.ocScopeId !== variables.issueId || !Array.isArray(history.nodes) || history.nodes.length > 50) {
+    const pageInfo = row(history.pageInfo);
+    if (issue.ocScopeId !== variables.issueId || !Array.isArray(history.nodes) || history.nodes.length > size ||
+      typeof pageInfo.hasNextPage !== 'boolean' || (pageInfo.hasNextPage && !name(pageInfo.endCursor))) {
       throw new Error('Invalid Linear issue history page');
     }
     for (const node of history.nodes) linearId(row(node).id);
+    // A short complete history is the full upstream page. On truncation, refetch
+    // the original page with fresh parent visibility and return only its result.
+    if (size === 8 && pageInfo.hasNextPage) return readHistoryPage(query, variables, 50);
     const allowed = publicIssue({id: issue.ocScopeId, trashed: issue.ocScopeTrashed, team: issue.ocScopeTeam});
     return {...response, data: {data: {issue: {history: {...history, nodes: allowed ? history.nodes : []}}}}};
   }
@@ -279,7 +292,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
       if (Object.keys(filter).length !== 1 || Object.keys(updated).length !== 1 || typeof updated.gte !== 'string' || !Number.isFinite(Date.parse(updated.gte))) throw new Error('Invalid Linear incremental cursor');
     }
     await organization();
-    if (stream === 'issue_history') return readHistoryPage(String(input.query), variables);
+    if (stream === 'issue_history') return readHistoryPage(String(input.query), variables, variables.after == null ? 8 : 50);
     const response = await request<GraphResponse<unknown>>({endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'}, body});
     checkRateLimit(response);
     // Upstream must see errors as failures even when Linear also returns partial data.
