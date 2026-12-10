@@ -73,6 +73,22 @@ export function createS3Request({endpoint, region = 'us-east-1', bucket, prefix,
   };
 }
 
+async function boundedBody(response: Response, maxBytes: number): Promise<Buffer> {
+  const tooLarge = () => Object.assign(new Error('Object exceeds read limit'), {permanent: true});
+  if (Number(response.headers.get('content-length')) > maxBytes) {
+    await response.body?.cancel();
+    throw tooLarge();
+  }
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for await (const part of response.body!) {
+    size += part.length;
+    if (size > maxBytes) throw tooLarge();
+    parts.push(part);
+  }
+  return Buffer.concat(parts, size);
+}
+
 export function createObjectStore(config:S3Config) {
   const {bucket,endpoint,region = 'us-east-1'} = config;
   const send = createS3Request(config);
@@ -90,6 +106,57 @@ export function createObjectStore(config:S3Config) {
       throw error;
     }
     return res;
+  }
+
+  // Finish each HTTP body before yielding it to a consumer that may wait on
+  // external APIs for minutes. Pin subsequent ranges to the first representation.
+  async function* readBuffered(key: string, maxBytes: number) {
+    const pageBytes = 4 * 1024 * 1024;
+    let offset = 0, total: number | undefined, tag: string | null = null;
+    do {
+      const end = Math.min(offset + pageBytes, total ?? maxBytes) - 1;
+      const headers = {range: `bytes=${offset}-${end}`, ...(tag && {'if-match': tag})};
+      let res: Response;
+      try { res = await request('GET', key, {headers}); } catch (error) {
+        // A zero-byte object has no satisfiable range. Read it normally so
+        // validation sees the same bytes as before.
+        if (offset || serviceError(error).status !== 416) throw error;
+        res = await request('GET', key);
+      }
+      if (res.status === 404) throw new Error('Source object is not available');
+      if (!offset && res.status === 200) {
+        // Some compatible stores ignore Range. Consume their single response
+        // using the same compressed-object limit as a non-streaming store.
+        yield await boundedBody(res, maxBytes);
+        return;
+      }
+      const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get('content-range') ?? '');
+      const length = Number(range?.[3]), last = Number(range?.[2]), etag = res.headers.get('etag');
+      if (res.status !== 206 || !range || !Number.isSafeInteger(length) || length <= offset ||
+          Number(range[1]) !== offset || last !== Math.min(end, length - 1) ||
+          (total !== undefined && (length !== total || etag !== tag))) {
+        await res.body?.cancel();
+        throw new Error('Invalid S3 archive range');
+      }
+      if (length > maxBytes) {
+        await res.body?.cancel();
+        throw Object.assign(new Error('Object exceeds read limit'), {permanent: true});
+      }
+      if (!offset && last + 1 < length && (!etag || !/^"[^"\r\n]+"$/.test(etag))) {
+        // A store without strong ETags cannot safely combine multiple GETs.
+        await res.body?.cancel();
+        const whole = await request('GET', key);
+        if (whole.status !== 200) { await whole.body?.cancel(); throw new Error('Incomplete S3 archive'); }
+        yield await boundedBody(whole, maxBytes);
+        return;
+      }
+      const bytes = await boundedBody(res, last - offset + 1);
+      if (bytes.length !== last - offset + 1) throw new Error('Incomplete S3 archive range');
+      total = length;
+      tag = etag;
+      offset = last + 1;
+      yield bytes;
+    } while (offset < total);
   }
 
   async function listPage(prefix: string, {delimiter, continuationToken, maxKeys=1000, requireComplete=false}: ListOptions = {}) {
@@ -167,17 +234,7 @@ export function createObjectStore(config:S3Config) {
       const res = await request('GET', key);
       if (res.status === 404) return null;
       if (maxBytes === undefined) return Buffer.from(await res.arrayBuffer());
-      if (Number(res.headers.get('content-length')) > maxBytes) {
-        await res.body?.cancel();
-        throw Object.assign(new Error('Object exceeds read limit'), {permanent: true});
-      }
-      const parts = []; let size = 0;
-      for await (const part of res.body!) {
-        size += part.length;
-        if (size > maxBytes) throw Object.assign(new Error('Object exceeds read limit'), {permanent: true});
-        parts.push(part);
-      }
-      return Buffer.concat(parts);
+      return boundedBody(res, maxBytes);
     },
 
     delete: (key: string) => request('DELETE', key).then(() => undefined),
@@ -254,8 +311,9 @@ export function createObjectStore(config:S3Config) {
     },
 
     /** Bounded streaming reads for connector files; closes the response on error/cancellation. */
-    async *read(key: string, {maxBytes = 256 * 1024 * 1024}: ReadOptions = {}) {
+    async *read(key: string, {maxBytes = 256 * 1024 * 1024, bufferedRanges}: ReadOptions & {bufferedRanges?: boolean} = {}) {
       if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error('Invalid object read limit');
+      if (bufferedRanges) { yield* readBuffered(key, maxBytes); return; }
       const res = await request('GET', key);
       if (res.status === 404) throw new Error('Source object is not available');
       if (Number(res.headers.get('content-length')) > maxBytes) {

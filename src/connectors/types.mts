@@ -25,7 +25,7 @@ export interface ObjectPage { keys: string[]; prefixes?: string[]; nextToken?: s
 export interface ConnectorStore {
   bucket?: string;
   get(key: string, options?: ReadOptions): Promise<Buffer | null>;
-  read?(key: string, options?: ReadOptions): AsyncIterable<Uint8Array>;
+  read?(key: string, options?: ReadOptions & {bufferedRanges?: boolean}): AsyncIterable<Uint8Array>;
   put(key: string, bytes: Uint8Array, mediaType?: string): Promise<unknown>;
   listPage(prefix: string, options?: ListOptions): Promise<ObjectPage>;
 }
