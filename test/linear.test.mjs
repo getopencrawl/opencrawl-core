@@ -324,3 +324,41 @@ test('history access fails on incomplete, misbound, nested, and cycling provider
     await assert.rejects(access.describeMany([wanted]),expected);
   }
 });
+
+test('Linear archive imports bound search writes and publish chunked resources after their passages',async()=>{
+  const key=binding.rawPrefix+'stream=issues/date=2026-11-17/sync=test/bulk.jsonl.gz';
+  const rows=Array.from({length:210},(_,i)=>({_airbyte_extracted_at:at,_airbyte_data:{
+    id:uuid(1000+i),title:'Issue '+i,description:i===100?'A full paragraph about this issue.\n'.repeat(500):'One paragraph.',
+  }}));
+  const splitId='issue:'+rows[100]._airbyte_data.id,deniedId='issue:'+rows[50]._airbyte_data.id;
+  const objects=new Map([[key,gzipSync(rows.map(row=>JSON.stringify(row)).join('\n')+'\n')]]);
+  const store={get:async k=>objects.get(k),put:async(k,value)=>objects.set(k,value)};
+  const reads=[],writes=[];
+  const linear={describeMany:async ids=>{
+    reads.push(ids.length);
+    return new Map(ids.filter(id=>id!==deniedId).map(id=>[id,{lines:[]}]));
+  }};
+  let fail=true;
+  const search={identity:'test-linear-bulk',putDocuments:async(principal,declared,items)=>{
+    assert.equal(principal.tenantId,tenantId);assert.equal(declared,binding);
+    assert.ok(items.length>0&&items.length<=100);
+    if(fail&&items.some(i=>i.document.sourceId===splitId))throw Error('write interrupted');
+    writes.push(items);
+  }};
+  const pipeline=createConnectorPipeline({binding,store,search,linear});
+  await assert.rejects(pipeline.processObject({key}),/write interrupted/);
+  assert.equal(objects.size,1);
+  fail=false;writes.length=0;reads.length=0;
+  const result=await pipeline.processObject({key}),items=writes.flat().map(i=>i.document);
+  const parents=items.filter(d=>!d.parentId),parent=parents.find(d=>d.sourceId===splitId);
+  assert.deepEqual(parents.map(d=>d.sourceId),rows.map(row=>'issue:'+row._airbyte_data.id).filter(id=>id!==deniedId));
+  assert.ok(parent.chunkCount>1);
+  const children=items.filter(d=>d.parentId===splitId);
+  assert.equal(children.length,parent.chunkCount);
+  const firstParent=writes.findIndex(group=>group.some(i=>i.document.sourceId===splitId));
+  assert.ok(writes.slice(0,firstParent).flat().filter(i=>i.document.parentId===splitId).length===children.length);
+  assert.equal(result.records,items.length);
+  assert.deepEqual(reads,[100,100,10]);
+  assert.ok(writes.length<=6,'expected at most six search writes, saw '+writes.length);
+  assert.equal((await pipeline.processObject({key})).status,'already-indexed');
+});
