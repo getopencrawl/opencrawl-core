@@ -122,7 +122,16 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
   }
   async function organization() {
     const result = await linearQuery<{organization: {id: string}}>(request, 'query OpenCrawlOrganization { organization { id } }');
-    if (result.organization?.id !== workspaceId) throw new Error('Linear workspace changed');
+    checkOrganization(result.organization);
+  }
+  function checkOrganization(value: unknown) {
+    if (row(value).id !== workspaceId) throw new Error('Linear workspace changed');
+  }
+  async function checkErrorOrganization(data: {organization?: Row | null} | null | undefined) {
+    // A provider error can null the whole response. Verify its workspace before
+    // returning an error to Airbyte or treating a missing resource as a denial.
+    if (!data) await organization();
+    else checkOrganization(data.organization);
   }
   function identity(sourceId: string) {
     const [kind, id, historyId, extra] = sourceId.split(':');
@@ -147,7 +156,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
       const variables = Object.fromEntries(batch.flatMap((p, i) => [[`id${i}`, p.id], [`after${i}`, p.after]]));
       const response = await request<GraphResponse<Record<string, Row | null>>>({
         endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: {query: `query OpenCrawlHistoryAccess(${vars.join(', ')}) { ${fields.join(' ')} }`, variables},
+        body: {query: `query OpenCrawlHistoryAccess(${vars.join(', ')}) { organization { id } ${fields.join(' ')} }`, variables},
       });
       checkRateLimit(response);
       if (response.status !== 200) throw new Error('Linear history access failed');
@@ -160,11 +169,13 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
           missing.add(alias);
         }
         // A missing non-null issue can null the entire GraphQL response.
+        await checkErrorOrganization(response.data.data);
         queue.unshift(...batch.filter((_, i) => !missing.has('r' + i)));
         continue;
       }
       const data = response.data.data;
       if (!data) throw new Error('Incomplete Linear history access response');
+      checkOrganization(data.organization);
       for (const [i, parent] of batch.entries()) {
         const alias = 'r' + i, issue = data[alias];
         if (!Object.hasOwn(data, alias) || (issue && issue.id !== parent.id)) throw new Error('Incomplete Linear history access response');
@@ -190,7 +201,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
   }
   async function describeResources(sourceIds: string[], teamLimit: 4 | 250): Promise<Map<string, LinearContext>> {
     if (sourceIds.length > 100) throw new Error('Linear access batch exceeds 100');
-    await organization();
+    if (!sourceIds.length) await organization();
     const result = new Map<string, LinearContext>(), histories = new Map<string, Set<string>>();
     const ordinary = [...new Set(sourceIds)].flatMap(sourceId => {
       const item = identity(sourceId);
@@ -209,7 +220,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
         declarations.push('$teamLimit: Int!');
         variables.teamLimit = teamLimit;
       }
-      const query = `query OpenCrawlAccess(${declarations.join(', ')}) { ${selection} }`;
+      const query = `query OpenCrawlAccess(${declarations.join(', ')}) { organization { id } ${selection} }`;
       const response = await request<GraphResponse<Record<string, Row | null>>>({endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'}, body: {query, variables}});
       checkRateLimit(response);
       if (response.status !== 200) throw new Error('Linear access failed');
@@ -224,12 +235,14 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
           if([...missing].some(alias=>typeof alias!=='string'||!/^r\d+$/.test(alias)||Number(alias.slice(1))>=batch.length))throw new Error('Unattributed Linear access failure');
           const remaining=batch.filter((_,i)=>!missing.has('r'+i));
           if(remaining.length===batch.length)throw new Error('Linear access failure did not identify a resource');
+          await checkErrorOrganization(response.data.data);
           if(remaining.length)for(const [key,value]of await describeResources(remaining.map(item=>item.sourceId), teamLimit))result.set(key,value);
           continue;
         }
         throw new Error('Linear access failed');
       }
       if (!response.data.data) throw new Error('Incomplete Linear access response');
+      checkOrganization(response.data.data.organization);
       const truncated: string[] = [];
       for (const [i, item] of batch.entries()) {
         const value = response.data.data['r' + i];
@@ -258,15 +271,17 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
     linearId(variables.issueId);
     const scope = 'issue(id: $issueId) { ocScopeId: id ocScopeTrashed: trashed ocScopeTeam: team { visibility organization { id } } }';
     const pageQuery = size === 8 ? query.replace(/\bfirst:\s+50\b/, 'first: 8') : query;
-    const scopedQuery = pageQuery.trimEnd().slice(0, -1) + scope + ' }';
-    const response = await request<GraphResponse<{issue: Row}>>({
+    const scopedQuery = pageQuery.trimEnd().slice(0, -1) + ' organization { id } ' + scope + ' }';
+    const response = await request<GraphResponse<{issue: Row; organization: Row}>>({
       endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'},
       body: {query: scopedQuery, variables},
     });
     checkRateLimit(response);
     if (response.status !== 200 || response.data?.errors?.length) {
+      await checkErrorOrganization(response.data?.data);
       return {...response, data: {...response.data, data: null}};
     }
+    checkOrganization(response.data?.data?.organization);
     const issue = row(response.data?.data?.issue), history = row(issue.history);
     const pageInfo = row(history.pageInfo);
     if (issue.ocScopeId !== variables.issueId || !Array.isArray(history.nodes) || history.nodes.length > size ||
@@ -291,8 +306,8 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
       const filter = row(variables.filter), updated = row(filter.updatedAt);
       if (Object.keys(filter).length !== 1 || Object.keys(updated).length !== 1 || typeof updated.gte !== 'string' || !Number.isFinite(Date.parse(updated.gte))) throw new Error('Invalid Linear incremental cursor');
     }
-    await organization();
     if (stream === 'issue_history') return readHistoryPage(String(input.query), variables, variables.after == null ? 8 : 50);
+    await organization();
     const response = await request<GraphResponse<unknown>>({endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'}, body});
     checkRateLimit(response);
     // Upstream must see errors as failures even when Linear also returns partial data.
