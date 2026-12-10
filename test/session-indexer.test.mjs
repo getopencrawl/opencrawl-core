@@ -75,14 +75,43 @@ test('large discovery pages bound receipt reads, retain pagination order, and se
   }finally{active--;}
  };
  const first=await worker.listPage();
- assert.equal(first.cursor,keys[199]);assert.equal(reads,200);assert.equal(peak,32);assert.equal(active,0);
+ assert.equal(first.cursor,keys[199]);assert.equal(reads,200);assert.equal(peak,64);assert.equal(active,0);
  assert.deepEqual(first.keys,keys.slice(0,200).filter(key=>!indexed.has(digest(key)+'.json')));
  const second=await worker.listPage({cursor:first.cursor});
  assert.equal(second.cursor,null);assert.deepEqual(second.keys,keys.slice(200).filter(key=>!indexed.has(digest(key)+'.json')));
  deny=true;reads=0;peak=0;
  await assert.rejects(worker.listPage(),/receipt unavailable/);
- assert.equal(active,0);assert.equal(reads,32);assert.equal(peak,32);
+ assert.equal(active,0);assert.equal(reads,64);assert.equal(peak,64);
  deny=false;assert.deepEqual((await worker.listPage()).keys,first.keys);
+});
+
+test('session discovery advances across bounded clean pages and stops at the first unfinished page',async()=>{
+ const store=memoryStore(),prefix='sessions/discovery/v1';
+ const root=prefix+'/'+sessionScope(owner)+'/codex/'+digest('device')+'/'+digest('session')+'/';
+ const source=Array.from({length:1201},(_,i)=>root+digest(String(i))+'.json.gz').sort();
+ for(const key of source)store.data.set(key,Buffer.from('unread source'));
+ const list=store.listPage,requests=[];
+ store.listPage=(path,options)=>{assert.equal(path,prefix+'/'+sessionScope(owner)+'/');assert.equal(options.maxKeys,200);assert.equal(options.requireComplete,true);requests.push(options.continuationToken);return list(path,options);};
+ const missing=new Set();let reads=0,checks=0,allowed=true;
+ store.get=async key=>{reads++;return missing.has(key.split('/').at(-1))?null:Buffer.from('{"status":"indexed"}');};
+ const worker=createSessionPipeline({store,prefix,principal:owner,search:{identity:'test'},checkActive:async()=>{checks++;if(!allowed&&checks===2)throw Error('revoked');}});
+ assert.deepEqual(await worker.listPage(),{keys:[],cursor:source[999]});assert.equal(requests.length,5);assert.equal(reads,1000);
+ assert.deepEqual(await worker.listPage({cursor:source[999]}),{keys:[],cursor:null});assert.equal(reads,1201);
+ for(const key of [source[270],source[398]])missing.add(digest(key)+'.json');
+ requests.length=0;reads=0;assert.deepEqual(await worker.listPage(),{keys:[source[270],source[398]],cursor:source[399]});
+ assert.equal(requests.length,2);assert.equal(reads,400);
+ allowed=false;checks=0;reads=0;await assert.rejects(worker.listPage(),/revoked/);assert.equal(reads,200);
+});
+
+test('session discovery rejects cycles, out-of-scope keys and invalid intermediate cursors',async()=>{
+ const store=memoryStore(),prefix='sessions/discovery/v1';
+ const worker=createSessionPipeline({store,prefix,principal:owner,search:{identity:'scan'}});
+ store.listPage=async(_,options)=>({keys:[],nextToken:options.continuationToken==='first'?'second':'first'});
+ await assert.rejects(worker.listPage({cursor:'first'}),/cursor cycle/);
+ store.listPage=async()=>({keys:['sessions/foreign/key'],nextToken:null});
+ await assert.rejects(worker.listPage(),/Invalid source pagination page/);
+ store.listPage=async()=>({keys:[],nextToken:''});
+ await assert.rejects(worker.listPage(),/Invalid source pagination cursor/);
 });
 
 test('bulk item errors are failures even with HTTP 200; search binds the team and retains human attribution',async()=>{

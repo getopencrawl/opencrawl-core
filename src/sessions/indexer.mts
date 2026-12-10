@@ -1,3 +1,4 @@
+import {SourcePaginationError} from '../connectors/workflow.mjs';
 import {sessionMessage} from './recent.mjs';
 import {messageFingerprint} from './capture-matches.mjs';
 import {expandReplicasPayload} from './replicas-payload.mjs';
@@ -148,28 +149,38 @@ export function createSessionPipeline({store,privacy,userMessages,eventIdentitie
     const receipt=await store.get(receiptKey(key));
     return Boolean(receipt&&parseJson<{status: string}>(receipt).status==='indexed');
   }
+  async function pendingPage(cursor: string | null) {
+    await checkActive();
+    const page=await store.listPage(sourcePrefix,{continuationToken:cursor,maxKeys:200,requireComplete:true});
+    if(page.keys.length>200||page.keys.some(key=>!key.startsWith(sourcePrefix)))throw new SourcePaginationError('invalid-page');
+    const keys=page.keys.filter(key=>sourceBatchIdentity(prefix,key)||memorySourceIdentity(prefix,key));
+    const pending:(string|null)[]=Array(keys.length).fill(null);
+    let next=0,failed=false,failure:unknown;
+    await Promise.all(Array.from({length:Math.min(64,keys.length)},async()=>{
+      while(!failed){
+        const offset=next++;if(offset>=keys.length)return;
+        try{if(!await indexed(keys[offset]!))pending[offset]=keys[offset]!;}
+        catch(error){failed=true;failure=error;}
+      }
+    }));
+    if(failed)throw failure;
+    return {keys:pending.filter((key): key is string=>key!==null),cursor:page.nextToken??null};
+  }
   return {
     async listPage({cursor=null}: {cursor?: string | null}={}) {
       if(cursor!==null&&(typeof cursor!=='string'||cursor.length>8192))throw Object.assign(new Error('Invalid session cursor'),{permanent:true});
-      await checkActive();
-      // Larger bounded pages amortize listing/Temporal overhead across metadata
-      // and already-indexed keys. Five pages still cap a segment at 1,000 objects;
-      // workflow commands and opaque continuation-token semantics are unchanged.
-      const page=await store.listPage(sourcePrefix,{continuationToken:cursor,maxKeys:200});
-      const keys=page.keys.filter(key=>sourceBatchIdentity(prefix,key)||memorySourceIdentity(prefix,key));
-      // Keep receipt reads bounded independently of page size, preserve source
-      // order, and settle every read before returning an activity failure.
-      const pending:(string|null)[]=Array(keys.length).fill(null);
-      let next=0,failed=false,failure:unknown;
-      await Promise.all(Array.from({length:Math.min(32,keys.length)},async()=>{
-        while(!failed){
-          const offset=next++;if(offset>=keys.length)return;
-          try{if(!await indexed(keys[offset]!))pending[offset]=keys[offset]!;}
-          catch(error){failed=true;failure=error;}
-        }
-      }));
-      if(failed)throw failure;
-      return {keys:pending.filter((key): key is string=>key!==null),cursor:page.nextToken||null};
+      // Cross up to five already-indexed pages in one activity. Stop at the first
+      // pending page so a workflow still admits at most 200 pending sources per call.
+      const seen=new Set<string>(cursor===null?[]:[cursor]);
+      for(let pages=1;;pages++){
+        const page=await pendingPage(cursor);
+        if(page.cursor===null)return page;
+        if(typeof page.cursor!=='string'||!page.cursor||page.cursor.length>8192)throw new SourcePaginationError('invalid-cursor');
+        if(seen.has(page.cursor))throw new SourcePaginationError('cycle');
+        if(page.keys.length||pages===5)return page;
+        seen.add(page.cursor);
+        cursor=page.cursor;
+      }
     },
     async processObject({key}: {key: string}) {
       authorizedKey(key);await checkActive();
