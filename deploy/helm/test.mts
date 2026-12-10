@@ -187,3 +187,28 @@ test('application-only release renders with secret references and prevents SQL i
   for(const suffix of ['app','worker'])assert.ok(renamed.stdout.includes('name: '+applicationName(custom)+'-'+suffix+'\n'));
   const bad=spawnSync(process.env.HELM||'helm',['template','sample',join(root,'opencrawl'),'--set','runtime.enabled=false,postgresql.existingSecret=test,objectStorage.existingSecret=test,temporal.existingSecret=test','--set-string','postgresql.databases[0].name=bad;drop','--set','postgresql.databases[0].user=app,postgresql.databases[0].passwordKey=PASSWORD'],{encoding:'utf8'});assert.notEqual(bad.status,0);assert.match(bad.stderr,/pattern/);
 });
+
+test('worker startup and readiness probes follow the configured heartbeat path',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'opencrawl-worker-probe-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const path=join(dir,'custom heartbeat.json');
+  const rendered=spawnSync(process.env.HELM||'helm',[
+    'template','sample',join(root,'opencrawl'),'--show-only','templates/runtime.yaml',
+    '--set','postgresql.enabled=false,temporal.enabled=false,opensearch.enabled=false,objectStorage.enabled=false,runtime.existingSecret=app-secrets,image.tag=sha-test',
+    '--set-string','runtime.env.OPENCRAWL_WORKER_READY_PATH='+path,
+  ],{encoding:'utf8'});
+  assert.equal(rendered.status,0,rendered.stderr);
+  const commands=[...rendered.stdout.matchAll(/(?:startupProbe|readinessProbe):\s+exec: \{command: (\[.*\])\}/g)];
+  assert.equal(commands.length,2);
+  for(const [,command] of commands){
+    const [node,...args]=JSON.parse(command) as string[];
+    assert.equal(node,'node');
+    const run=()=>spawnSync(process.execPath,args,{env:{...process.env,OPENCRAWL_WORKER_READY_PATH:path}}).status;
+    writeFileSync(path,JSON.stringify({checkedAt:new Date().toISOString()}));
+    assert.equal(run(),0);
+    writeFileSync(path,JSON.stringify({checkedAt:new Date(0).toISOString()}));
+    assert.equal(run(),1);
+    rmSync(path);
+    assert.equal(run(),1);
+  }
+});
