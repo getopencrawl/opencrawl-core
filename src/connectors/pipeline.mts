@@ -1,6 +1,7 @@
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import type {PipelineOptions, DocumentItem, AirbyteEnvelope, SlackFileRecord, SlackRecord, GitHubRecord} from './types.mjs';
 import {authorize, indexingReceiptPrefix, objectStream, receiptKey, selectedObject, validateBinding} from './scope.mjs';
+import {documentTextVersion, UnsupportedDocumentFormat} from './document-text.mjs';
 import {normalizeSlackFile} from './slack-files.mjs';
 import {normalizeSlack} from './slack.mjs';
 import {normalizeGitHub} from './github.mjs';
@@ -23,6 +24,19 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
   const receiptPrefix = indexingReceiptPrefix(binding, search.identity);
   const visibilityInputKey = receiptPrefix + 'linear-visibility-input';
   const visibilityReceiptKey = receiptPrefix + 'linear-visibility.json';
+  // Format decisions are scoped to this extractor and index. A matching archive
+  // digest is required because an operator may replace bytes under a source key.
+  const unsupportedKey = (receipt: string) => receiptPrefix + 'unsupported/' + documentTextVersion + '/' + receipt.slice(receiptPrefix.length);
+  async function needsIndexing(key: string) {
+    const receipt = receiptKey(binding, search.identity, key);
+    if (await store.get(receipt, {maxBytes: 8192})) return false;
+    if (binding.provider !== 'slack' || objectStream(binding, key) !== 'file_documents') return true;
+    const decision = await store.get(unsupportedKey(receipt), {maxBytes: 128});
+    if (!decision || !/^[a-f0-9]{64}$/.test(decision.toString())) return true;
+    // Oversized or unreadable sources take the ordinary durable activity path.
+    const raw = await store.get(key, {maxBytes: 128 * 1024});
+    return !raw || createHash('sha256').update(raw).digest('hex') !== decision.toString();
+  }
   async function active() { authorize(principal, binding); await checkActive(binding); }
   return {
     async listPage({cursor}: {cursor?: string | null} = {}) {
@@ -72,11 +86,9 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
       const pending: string[] = [];
       for (let start = 0; start < keys.length; start += 8) {
         const group = keys.slice(start, start + 8);
-        const receipts = await Promise.allSettled(group.map(key =>
-          store.get(receiptKey(binding, search.identity, key), {maxBytes: 8192})));
-        for (const [i, receipt] of receipts.entries()) {
-          // A read failure leaves the individual object on its ordinary durable retry path.
-          if (receipt.status === 'rejected' || !receipt.value) pending.push(group[i]);
+        const checks = await Promise.allSettled(group.map(needsIndexing));
+        for (const [i, check] of checks.entries()) {
+          if (check.status === 'rejected' || check.value) pending.push(group[i]);
         }
       }
       await active();
@@ -88,6 +100,7 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
       const receipt = receiptKey(binding, search.identity, key);
       if (await store.get(receipt, {maxBytes: 8192})) return {status: 'already-indexed', records: 0};
       let batch: DocumentItem[] = []; let records = 0, batchBytes = 0;
+      let unsupported: UnsupportedDocumentFormat | undefined;
       let linearRows: AirbyteEnvelope[] = [], linearBytes = 0;
       async function flush() {
         if (!batch.length) return;
@@ -116,6 +129,7 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
         linearRows=[];linearBytes=0;
       }
       const result = await readRecords(store, key, async envelope => {
+        if (unsupported) throw unsupported; // Only a verified single-row archive can be skipped.
         if(binding.provider==='linear'){
           linearResourceId(stream,envelope._airbyte_data);
           const bytes=Buffer.byteLength(JSON.stringify(envelope));
@@ -124,7 +138,12 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
         }
         if(binding.provider==='slack' && stream==='file_documents') {
           await flush();
-          const file=await normalizeSlackFile(binding,envelope as AirbyteEnvelope<SlackFileRecord>,key,{store});
+          const file=await normalizeSlackFile(binding,envelope as AirbyteEnvelope<SlackFileRecord>,key,{store}).catch(error => {
+            if (!(error instanceof UnsupportedDocumentFormat) || records) throw error;
+            unsupported = error;
+            return null;
+          });
+          if (!file) return;
           // Publish the manifest only after every immutable chunk has committed.
           for(let offset=0;offset<file.chunks.length;offset+=8) {
             await active();await search.putDocuments(principal,binding,file.chunks.slice(offset,offset+8));
@@ -136,6 +155,11 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
         const documents = binding.provider === 'slack' ? [normalizeSlack(binding, stream, envelope as AirbyteEnvelope<SlackRecord>, key)] : normalizeGitHub(binding, stream, envelope as AirbyteEnvelope<GitHubRecord>, key);
         for (const normalized of documents) await enqueue(normalized);
       }, {heartbeat, source: {provider: binding.provider, stream}});
+      if (unsupported) {
+        await active();
+        await store.put(unsupportedKey(receipt), Buffer.from(result.sha256), 'text/plain');
+        throw unsupported;
+      }
       await flush();
       await flushLinear();
       await active();

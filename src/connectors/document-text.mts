@@ -2,6 +2,14 @@ import type {ExtractionResult} from './types.mjs';
 import {Worker} from 'node:worker_threads';
 import {createHash} from 'node:crypto';
 
+// Bump when supported formats change so rejected originals are reconsidered.
+export const documentTextVersion = 'document-text-v1';
+
+export class UnsupportedDocumentFormat extends Error {
+  readonly permanent = true;
+  constructor() { super('Document text extraction failed: unsupported format; source retained for inspection'); }
+}
+
 const MAX_BYTES = 20 * 1024 * 1024;
 /** Extract API/document text layers only. Never fetch links, execute document code,
  * or OCR images. Parsing runs in a disposable thread with a bounded lifetime. */
@@ -27,13 +35,13 @@ export async function extractDocumentText(bytes: Uint8Array, {mediaType, signal,
       const cleanup = () => {clearTimeout(timer); signal?.removeEventListener('abort', abort);};
       worker.once('message', (message: ExtractionResult & {error?: string; unsupported?: boolean}) => {
         cleanup();
-        if (message.unsupported === true) reject(Object.assign(new Error('Document text extraction failed: unsupported format; source retained for inspection'), {permanent:true}));
+        if (message.unsupported === true) reject(new UnsupportedDocumentFormat());
         else if (message.error) reject(new Error(message.error));
         else resolve(message);
       });
       worker.once('error', () => {cleanup(); reject(new Error('Document parser failed'));});
       worker.once('exit', code => {cleanup(); reject(new Error('Document parser exited without a result'));});
     });
-    return {sourceSha256, sourceBytes: bytes.byteLength, extractor: 'document-text-v1', ...result};
+    return {sourceSha256, sourceBytes: bytes.byteLength, extractor: documentTextVersion, ...result};
   } finally {await worker.terminate();}
 }
