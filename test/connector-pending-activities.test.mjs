@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setImmediate as tick} from 'node:timers/promises';
 import {MockActivityEnvironment} from '@temporalio/testing';
+import {gzipSync} from 'node:zlib';
+import {createLinearAccess, LinearRateLimit} from '../dist/src/integrations/linear-access.mjs';
 import {connectorActivities} from '../dist/src/connectors/temporal/worker.mjs';
 import {createConnectorPipeline} from '../dist/src/connectors/pipeline.mjs';
 import {pipelineVersion, receiptKey} from '../dist/src/connectors/scope.mjs';
@@ -64,4 +66,25 @@ test('completed Linear files still lead to the live visibility sweep',async()=>{
   const page=await env.run(worker.listPage,{});
   assert.deepEqual(page,{keys:[],cursor:'linear-visibility:',ignored:0});
   assert.deepEqual(await env.run(worker.listPage,{cursor:page.cursor}),{keys:[],cursor:null,ignored:0});assert.equal(sweeps,1);
+});
+
+test('Linear object and visibility activities retain the provider retry delay without a successful receipt',async()=>{
+  const h=fixture('linear'), env=new MockActivityEnvironment();
+  const id='00000001-1111-4111-8111-111111111111', key=h.keys[0];
+  const linear=createLinearAccess({tenantId:h.binding.tenantId,connectionId:h.binding.connectionId,workspaceId:id,
+    request:async()=>({status:200,data:{data:null,errors:[{extensions:{code:'RATELIMITED'}}]},headers:{'Retry-After':'3600'}})});
+  await h.store.put(key,gzipSync(JSON.stringify({_airbyte_extracted_at:1,_airbyte_data:{id}})));
+  h.search.listLinearResources=async()=>({resources:[{sourceId:'issue:'+id,available:true,resourceVersion:'v'}],after:null});
+  h.search.setLinearAvailability=async()=>assert.fail('a throttled page must not change availability');
+  h.store.put=async()=>assert.fail('a throttled operation must not issue a receipt');
+  const worker=connectorActivities({resolve:async()=>({...h,linear})});
+  for(const [activity,input] of [[worker.processObject,{key}],[worker.listPage,{cursor:'linear-visibility:'}]]){
+    await assert.rejects(env.run(activity,input),error=>
+      error.type==='LinearRateLimited'&&error.nextRetryDelay===3600000&&!error.nonRetryable);
+  }
+  const at=Date.parse('2026-12-10T09:00:00Z');
+  assert.equal(new LinearRateLimit({'Retry-After':'Thu, 10 Dec 2026 09:02:00 GMT'}).retryAfterMs(at),120000);
+  for(const hint of ['0','-1','no date','Infinity','9999999999999999999999']){
+    assert.equal(new LinearRateLimit({'retry-after':hint}).retryAfterMs(at),undefined);
+  }
 });
