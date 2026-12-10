@@ -14,7 +14,8 @@ const visibilityCursor = 'linear-visibility:';
 const visibilityIntervalMs = 60 * 60 * 1000;
 
 /** One fixed authorized connection, one scoped bucket adapter, one scoped index. */
-export function createConnectorPipeline({binding, store, search, linear, checkActive = async () => {}, heartbeat = () => {}}: PipelineOptions, {listPendingOnly = false} = {}) {
+export function createConnectorPipeline({binding, store, search, linear, checkActive = async () => {}, heartbeat = () => {}}: PipelineOptions,
+  {listPendingOnly = false, startVisibility}: {listPendingOnly?: boolean; startVisibility?: (cursor: string) => Promise<void>} = {}) {
   validateBinding(binding);
   if(binding.provider==='linear'&&!linear)throw new Error('Linear permission adapter required for indexing');
   if (['granola', 'circleback', 'notion'].includes(binding.provider)) return createWorkspacePipeline({binding, store, search, checkActive, heartbeat});
@@ -39,6 +40,11 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
             const age = Date.now() - receipt.completedAt;
             if (receipt.generation === generation && age >= 0 && age < visibilityIntervalMs) return {keys: [], cursor: null, ignored: 0};
           }
+        }
+        if (startVisibility) {
+          await active();
+          await startVisibility(visibilityCursor + generation + '/' + after);
+          return {keys: [], cursor: null, ignored: 0};
         }
         const page = await search.listLinearResources(principal, binding, after);
         if (page.resources.length) {

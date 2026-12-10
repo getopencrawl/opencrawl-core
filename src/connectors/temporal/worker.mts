@@ -11,6 +11,24 @@ import {createConnectorPipeline} from '../pipeline.mjs';
 import {LinearRateLimit} from '../../integrations/linear-access.mjs';
 export {buildCountWorkflows,createCountWorker} from './count-worker.mjs';
 import {SourcePaginationError, assertSourcePaginationInput, assertSourcePaginationPage} from '../workflow.mjs';
+import {connectorScheduleId} from './client.mjs';
+
+// Scheduled input polling and its visibility walk each have one durable owner.
+// Explicit runs and the visibility workflow itself finish their own scan inline.
+function scheduledVisibility(input: ConnectorActivityInput) {
+  const ctx = Context.current();
+  if (!input.generation || !input.tenantId || !input.connectionId) return;
+  const schedule = connectorScheduleId(input, input.generation);
+  if (ctx.info.workflowType !== 'indexConnectorV1' || !ctx.info.workflowExecution?.workflowId.startsWith(schedule + '-')) return;
+  const {failed, cursor, paginationProgress, paginationFailure, ...reference} = input;
+  return async (nextCursor: string) => {
+    await ctx.client.workflow.start('indexConnectorV1', {
+      taskQueue: ctx.info.taskQueue, workflowId: 'linear-visibility-' + schedule,
+      workflowIdConflictPolicy: 'USE_EXISTING', workflowIdReusePolicy: 'ALLOW_DUPLICATE',
+      args: [{...reference, cursor: nextCursor}],
+    });
+  };
+}
 
 export async function buildConnectorWorkflows(path: string) {
   const {code} = await bundleWorkflowCode({workflowsPath: fileURLToPath(new URL('./workflows.cjs', import.meta.url))});
@@ -39,7 +57,8 @@ export function connectorActivities({resolve}: ConnectorActivityOptions) {
           throw Object.assign(new Error('Connector binding changed during indexing'), {permanent: true});
         }
         if (Context.current().cancellationSignal.aborted) throw new Error('Indexing cancelled');
-      }}, {listPendingOnly: true});
+      }}, {listPendingOnly: true,
+        startVisibility: action === 'listPage' && resolved.binding.provider === 'linear' ? scheduledVisibility(input) : undefined});
       const result = action === 'listPage' ? await pipeline.listPage(input) : await pipeline.processObject(input as {key: string});
       if (action === 'listPage') assertSourcePaginationPage(result);
       return result;

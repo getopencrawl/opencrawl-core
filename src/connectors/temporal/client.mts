@@ -26,10 +26,13 @@ export function connectorCountScheduler(config:Parameters<typeof connectorClient
     } finally {await runtime.connection.close();}
   };
 }
+export const connectorScheduleId = (reference: ConnectionReference, generation: string) =>
+  'connector-' + digest([reference.tenantId, reference.connectionId, generation]);
+
 export async function ensureConnectorSchedule(client: Client, {reference, taskQueue, generation = 'v1'}: {reference: ConnectionReference; taskQueue: string; generation?: string}) {
   if (!reference?.tenantId || !reference?.connectionId || !taskQueue || !/^v[1-9][0-9]*$/.test(generation)) throw new Error('Invalid connector schedule');
   const args = [{...reference, generation}];
-  const scheduleId = 'connector-' + digest([reference.tenantId, reference.connectionId, generation]);
+  const scheduleId = connectorScheduleId(reference, generation);
   try {
     await client.schedule.create({scheduleId, spec: {intervals: [{every: '5 minutes'}]},
       action: {type: 'startWorkflow', workflowType: 'indexConnectorV1', taskQueue, args}, state: {triggerImmediately: true},
