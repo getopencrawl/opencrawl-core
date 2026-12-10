@@ -90,6 +90,12 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
         records += batch.length; batch = []; batchBytes = 0;
         heartbeat({records});
       }
+      async function enqueue(normalized: DocumentItem) {
+        const bytes = Buffer.byteLength(JSON.stringify(normalized));
+        if (batch.length >= 100 || batchBytes + bytes > 1024 * 1024) await flush();
+        if (binding.provider !== 'slack' && !normalized.document.parentId && batch.some(d => d.document.parentId)) await flush();
+        batch.push(normalized); batchBytes += bytes;
+      }
       async function flushLinear() {
         if(!linearRows.length)return;
         await active();
@@ -98,10 +104,9 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
           const id=linearResourceId(stream,envelope._airbyte_data),context=contexts.get(id);
           if(!context)continue;
           const documents=normalizeLinear(binding,stream,envelope,key,context);
-          for(let offset=0;offset<documents.length-1;offset+=100){await active();await search.putDocuments(principal,binding,documents.slice(offset,Math.min(offset+100,documents.length-1)));}
-          await active();await search.putDocuments(principal,binding,documents.slice(-1));
-          records+=documents.length;heartbeat({records});
+          for(const normalized of documents)await enqueue(normalized);
         }
+        await flush();
         linearRows=[];linearBytes=0;
       }
       const result = await readRecords(store, key, async envelope => {
@@ -123,12 +128,7 @@ export function createConnectorPipeline({binding, store, search, linear, checkAc
           records++;heartbeat({records});return;
         }
         const documents = binding.provider === 'slack' ? [normalizeSlack(binding, stream, envelope as AirbyteEnvelope<SlackRecord>, key)] : normalizeGitHub(binding, stream, envelope as AirbyteEnvelope<GitHubRecord>, key);
-        for (const normalized of documents) {
-          const bytes = Buffer.byteLength(JSON.stringify(normalized));
-          if (batch.length >= 100 || batchBytes + bytes > 1024 * 1024) await flush();
-          if (binding.provider !== 'slack' && !normalized.document.parentId && batch.some(d => d.document.parentId)) await flush();
-          batch.push(normalized); batchBytes += bytes;
-        }
+        for (const normalized of documents) await enqueue(normalized);
       }, {heartbeat, source: {provider: binding.provider, stream}});
       await flush();
       await flushLinear();
