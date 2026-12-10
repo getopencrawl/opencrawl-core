@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readdir, readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {join, relative} from 'node:path';
-import {inspectAuthoredFiles, inspectSource, inspectUiText} from '../tools/architecture.ts';
+import {architecturePath, inspectAuthoredFiles, inspectSource, inspectUiText} from '../tools/architecture.ts';
 const root = fileURLToPath(new URL('../', import.meta.url));
 async function files(path: string): Promise<string[]> {const entries = await readdir(path, {withFileTypes: true}); return (await Promise.all(entries.map(entry => entry.isDirectory() ? files(join(path, entry.name)) : [join(path, entry.name)]))).flat();}
 
@@ -70,7 +70,7 @@ test('production source obeys the shared component and styling boundaries', asyn
   const violations = (await Promise.all(sourceFiles.filter(file => /\.tsx?$/.test(file)).map(async file => inspectSource(relative(root, file), await readFile(file, 'utf8'))))).flat();
   assert.deepEqual(violations, [], violations.map(value => `${value.file}:${value.line} ${value.message}`).join('\n'));
   for (const file of sourceFiles.filter(file => file.endsWith('.css'))) {
-    const name = relative(root, file);
+    const name = architecturePath(relative(root, file));
     assert.ok(name.startsWith('src/design/') || name === 'src/styles.css' || name === 'src/onboarding/onboarding.css', `Feature CSS must live in the shared design system: ${name}`);
     const css = await readFile(file, 'utf8');
     assert.deepEqual(inspectUiText(name, css), [], `Do not encode separator dots in ${name}`);
@@ -92,4 +92,12 @@ test('feature code routes network reads through the shared data layer', () => {
     assert.ok(inspectSource('src/new-page.tsx', read + "('/api/example')").some(item => item.rule === 'console-data-reads'));
   }
   assert.deepEqual(inspectSource('src/application/transport.ts', "fetch('/api/example')"), []);
+});
+
+test('Windows paths retain the same ownership rules as console source paths', () => {
+  assert.deepEqual(inspectSource('src\\design\\tabs.tsx', '<div role="tablist"/>'), []);
+  assert.deepEqual(inspectSource('src\\app.tsx', '<nav/>'), []);
+  assert.deepEqual(inspectSource('src\\onboarding\\shell.tsx', '<nav><h1>Setup</h1></nav>'), []);
+  assert.deepEqual(inspectSource('src\\application\\transport.ts', "fetch('/api/example')"), []);
+  assert.equal(inspectSource('src\\new-page.tsx', '<button>Save</button>')[0]?.rule, 'shared-controls');
 });
