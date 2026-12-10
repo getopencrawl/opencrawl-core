@@ -85,3 +85,39 @@ test('finds AWS credentials from the environment, containers, web identity and i
   const none = fakeS3({'PUT 169.254.169.254/latest/api/token': () => { throw new Error('no route'); }});
   await assert.rejects(awsCredentials({env: {}, fetch: none.fetch})(), /No S3 credentials/);
 });
+
+test('buffered archive reads pin large ranges and verify the body, total size and version', async () => {
+  const page = 4 * 1024 * 1024, size = page + 3, first = Buffer.alloc(page, 19), last = Buffer.from([4, 5, 6]);
+  async function run(outcome) {
+    let calls = 0; const received = [];
+    const store = createObjectStore({bucket: 'archive', credentials: {accessKeyId: 'a', secretAccessKey: 's'}, fetch: async (url, {headers}) => {
+      assert.equal(new URL(url).pathname, '/original'); calls++;
+      if (calls === 1) {
+        assert.equal(headers.range, 'bytes=0-4194303'); assert.equal(headers['if-match'], undefined);
+        return new Response(first, {status: 206, headers: {'content-range': `bytes 0-${page-1}/${size}`, etag: '"original"'}});
+      }
+      assert.equal(calls, 2); assert.equal(headers.range, `bytes=${page}-${size-1}`); assert.equal(headers['if-match'], '"original"');
+      if (outcome === 'refused') return new Response('', {status: 412});
+      return new Response(outcome === 'short' ? last.subarray(0, 2) : last, {status: 206, headers: {
+        etag: outcome === 'changed' ? '"different"' : '"original"',
+        'content-range': `bytes ${outcome === 'gap' ? page+1 : page}-${size-1}/${outcome === 'wrong total' ? size+1 : size}`,
+      }});
+    }});
+    for await (const b of store.read('original', {maxBytes: outcome === 'too large' ? page : size, bufferedRanges: true})) received.push(b);
+    assert.equal(calls, 2); assert.deepEqual(received, [first, last]);
+  }
+  await run('success');
+  for (const scenario of ['short', 'gap', 'changed', 'wrong total', 'too large', 'refused']) {
+    await assert.rejects(run(scenario), /archive range|read limit|412/);
+  }
+});
+
+test('buffered archive reads support stores ignoring ranges and empty objects', async () => {
+  for (const [status, expected] of [[200, Buffer.from('stored')], [416, Buffer.alloc(0)]]) {
+    let calls = 0;
+    const store = createObjectStore({bucket: 'archive', credentials: {accessKeyId: 'a', secretAccessKey: 's'}, fetch: async () =>
+      ++calls === 1 && status === 416 ? new Response('', {status: 416}) : new Response(expected)});
+    const parts = []; for await (const b of store.read('archive.gz', {maxBytes: 10, bufferedRanges: true})) parts.push(b);
+    assert.deepEqual(Buffer.concat(parts), expected); assert.equal(calls, status === 416 ? 2 : 1);
+  }
+});

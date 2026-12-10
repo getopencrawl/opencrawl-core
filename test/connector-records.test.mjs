@@ -85,3 +85,26 @@ test('decoder failures finish upstream cancellation before rejecting and leave n
     assert.equal(reads, stoppedAt, 'no source work may escape the rejected operation');
   }
 });
+
+test('Linear indexing closes the scoped HTTP body before processing rows and preserves the archive checksum', async () => {
+  const {createObjectStore} = await import('../dist/src/sessions/s3-store.mjs');
+  const rows = Array.from({length: 2255}, (_, id) => envelope('history-' + id));
+  const bytes = gzipSync(rows.map(JSON.stringify).join('\n'));
+  let requests = 0, closed = false, count = 0;
+  const archive = createObjectStore({bucket: 'archive', credentials: {accessKeyId: 'a', secretAccessKey: 's'}, fetch: async (url, {headers}) => {
+    assert.equal(new URL(url).pathname, '/history.gz');
+    assert.equal(headers.range, 'bytes=0-4194303'); requests++;
+    let offset = 0;
+    const body = new ReadableStream({pull(controller) {
+      if (offset === bytes.length) {closed = true; controller.close(); return;}
+      const end = Math.min(bytes.length, offset + 301); controller.enqueue(bytes.subarray(offset, end)); offset = end;
+    }});
+    return new Response(body, {status: 206, headers: {'content-range': `bytes 0-${bytes.length - 1}/${bytes.length}`}});
+  }});
+  const result = await readRecords(archive, 'history.gz', async value => {
+    assert.equal(closed, true); assert.deepEqual(value, rows[count++]);
+    if (count % 100 === 0) await setImmediate();
+  }, {source: {provider: 'linear', stream: 'issue_history'}});
+  assert.equal(requests, 1); assert.equal(result.records, rows.length);
+  assert.equal(result.sha256, createHash('sha256').update(bytes).digest('hex'));
+});

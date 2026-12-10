@@ -22,7 +22,7 @@ export async function readRecords<T = Record<string, unknown>>(store: ConnectorS
   const hash = createHash('sha256');
   const rawLineLimit = source?.provider === 'github' && source.stream === 'pull_requests' ? maxPullRequestBytes : maxRecordBytes;
   async function* compressedChunks() {
-    const input = store.read ? store.read(key, {maxBytes: 256 * 1024 * 1024}) : [await store.get(key, {maxBytes: 256 * 1024 * 1024})];
+    const input = store.read ? store.read(key, {maxBytes: 256 * 1024 * 1024, ...(source?.provider === 'linear' && mode === 'index' && {bufferedRanges: true})}) : [await store.get(key, {maxBytes: 256 * 1024 * 1024})];
     let compressed = 0;
     for await (const bytes of input) {
       if (!bytes) throw new Error('Source object is not available');
