@@ -133,14 +133,55 @@ test('Linear INPUT_ERROR for a missing initiative link excludes only that link; 
   ]){error=invalid;await assert.rejects(access.describeMany([missing,present]),/Linear access failed/);}
 });
 
-test('project permission reads fit Linear complexity limits without truncating team visibility',async()=>{
-  const f=fixture(),ids=[];
-  for(let i=0;i<12;i++){const id=uuid(300+i);f.state.rows['project'+i]={...f.state.rows.projects,id};ids.push('project:'+id);}
-  const proof=await f.access.describeMany(ids);
-  assert.equal(proof.size,12);
-  const batches=f.calls.filter(c=>c.body.query.includes('OpenCrawlAccess'));
-  assert.deepEqual(batches.map(c=>Object.keys(c.body.variables).length),[5,5,2]);
-  for(const call of batches)assert.match(call.body.query,/teams\(first: 250, includeArchived: true\)/);
+test('small Linear project team lists share one bounded request', async () => {
+  const f = fixture(), ids = [];
+  for (let i = 0; i < 20; i++) {
+    const id = uuid(300 + i);
+    f.state.rows['project' + i] = {...f.state.rows.projects, id};
+    ids.push('project:' + id);
+  }
+  assert.equal((await f.access.describeMany(ids)).size, 20);
+  const queries = f.calls.filter(c => c.body.query.includes('OpenCrawlAccess'));
+  assert.equal(queries.length, 1);
+  assert.match(queries[0].body.query, /teams\(first: \$teamLimit, includeArchived: true\)/);
+  assert.equal(queries[0].body.variables.teamLimit, 4);
+  assert.equal(Object.keys(queries[0].body.variables).length, 21);
+});
+
+test('truncated Linear projects and dependent resources require a fresh full proof', async () => {
+  const f = fixture(), team = f.state.rows.teams;
+  const kinds = ['project', 'project_update', 'project_milestone', 'customer_need', 'initiative_to_project', 'project', 'project'];
+  const ids = kinds.map((kind, i) => kind + ':' + uuid(500 + i));
+  const refetched = [];
+  const access = createLinearAccess({tenantId, connectionId, workspaceId, request: async input => {
+    const {query, variables} = input.body;
+    if (!query.includes('OpenCrawlAccess')) return f.request(input);
+    const limit = variables.teamLimit;
+    assert.ok(limit === 4 || limit === 250);
+    const data = {}, indexes = [];
+    for (const [key, id] of Object.entries(variables).filter(([key]) => /^id\d+$/.test(key))) {
+      const i = ids.findIndex(sourceId => sourceId.endsWith(':' + id));
+      assert.ok(i >= 0);
+      indexes.push(i);
+      const nodes = Array(4).fill(team);
+      if (limit === 250) nodes.push(i === 1 ? {...team, visibility: 'private'} :
+        i === 2 ? {...team, organization: {id: uuid(999)}} : team);
+      const project = {...f.state.rows.projects, id: kinds[i] === 'project' ? id : uuid(7),
+        name: limit === 250 ? 'Current project' : 'Earlier name',
+        trashed: limit === 250 && i === 5,
+        teams: {nodes, pageInfo: {hasNextPage: limit === 4 || i === 6}}};
+      const resource = kinds[i] === 'project' ? project : {id, project,
+        issue: f.state.rows.issues, initiative: f.state.rows.initiatives};
+      data['r' + key.slice(2)] = limit === 250 && i === 4 ? null : resource;
+    }
+    if (limit === 250) refetched.push(indexes);
+    return {status: 200, data: {data}};
+  }});
+  const allowed = await access.describeMany(ids);
+  assert.deepEqual([...allowed.keys()], [ids[0], ids[3]]);
+  assert.equal(allowed.get(ids[0]).title, 'Current project');
+  assert.ok(allowed.get(ids[3]).lines.includes('Project: Current project'));
+  assert.deepEqual(refetched, [[0, 1, 2, 3, 4], [5, 6]]);
 });
 
 test('source transport permits only upstream reads, rejects partial data and preserves filtered page cursors',async()=>{
