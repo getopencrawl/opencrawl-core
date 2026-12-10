@@ -93,3 +93,54 @@ test('new file revisions have different immutable chunk IDs, so late old writes 
  const a=fixture('old'),b=fixture('new');const old=await normalizeSlackFile(binding,a.envelope,key,{store:a.store}),fresh=await normalizeSlackFile(binding,b.envelope,key,{store:b.store});
  assert.equal(old.manifest.id,fresh.manifest.id);assert.notEqual(old.chunks[0].id,fresh.chunks[0].id);
 });
+
+test('scheduled scans skip only the same previously rejected Slack file bytes in the same source and realm', async () => {
+ const f=fixture(Buffer.from([0x50,0x4b,3,4,0xff])), env=new MockActivityEnvironment();
+ f.envelope._airbyte_data.media_type='application/zip';
+ const raw=gzipSync(JSON.stringify(f.envelope)+'\n'), blob=f.envelope._airbyte_data.content_key;
+ f.objects.set(key,raw);f.store.listPage=async()=>({keys:[key],nextToken:null});
+ let realm='first', blobReads=0, failRead=false, revoked=false;
+ const get=f.store.get;
+ f.store.get=async (k,options)=>{
+   if(k===blob)blobReads++;
+   if(k===key && options?.maxBytes===128*1024 && failRead)throw Error('temporary source read failure');
+   return get(k);
+ };
+ const worker=connectorActivities({resolve:async()=>({binding,store:f.store,search:{identity:realm,ensureIndex:async()=>{}}})});
+ const list=async()=> (await env.run(worker.listPage,{})).keys;
+ const reject=()=>assert.rejects(env.run(worker.processObject,{key}),e=>e.type==='InvalidConnectorInput'&&e.nonRetryable);
+ assert.deepEqual(await list(),[key]);await reject();
+ assert.equal(blobReads,1);assert.deepEqual(await list(),[]);assert.deepEqual(await list(),[]);assert.equal(blobReads,1);
+ assert.equal(f.objects.has(receiptKey(binding,realm,key)),false);
+ assert.equal([...f.objects.keys()].filter(k=>k.includes('/unsupported/')).length,1);
+ failRead=true;assert.deepEqual(await list(),[key]);failRead=false;
+ realm='second';assert.deepEqual(await list(),[key]);realm='first';
+ f.objects.set(key,gzipSync(JSON.stringify({...f.envelope,_airbyte_data:{...f.envelope._airbyte_data,available:false}})+'\n'));
+ assert.deepEqual(await list(),[key]);
+ f.objects.set(key,raw);
+ const rawGet=f.store.get;
+ f.store.get=async (...args)=>{const result=await rawGet(...args);if(args[0]===key)revoked=true;return result;};
+ const changing=connectorActivities({resolve:async()=>({binding,store:f.store,search:{identity:revoked?'revoked':'first',ensureIndex:async()=>{}}})});
+ await assert.rejects(env.run(changing.listPage,{}),e=>e.type==='InvalidConnectorInput'&&e.nonRetryable);
+});
+
+test('mixed archives, parser errors, damaged gzip and failed disposition writes remain pending', async () => {
+ const f=fixture(Buffer.from([0x50,0x4b,3,4,0xff])), env=new MockActivityEnvironment();
+ f.envelope._airbyte_data.media_type='application/zip';
+ const row=JSON.stringify(f.envelope),supported=JSON.stringify({...f.envelope,_airbyte_data:{...f.envelope._airbyte_data,available:false}});
+ f.store.listPage=async()=>({keys:[key],nextToken:null});
+ const search={identity:'mixed',ensureIndex:async()=>{},putDocuments:async()=>{}};
+ const worker=connectorActivities({resolve:async()=>({binding,store:f.store,search})});
+ const sources=[gzipSync(row+'\n'+supported),gzipSync(supported+'\n'+row),gzipSync(row).subarray(0,-3),
+   gzipSync(JSON.stringify({...f.envelope,_airbyte_data:{...f.envelope._airbyte_data,media_type:'application/pdf'}}))];
+ for(const raw of sources){
+   f.objects.set(key,raw);await assert.rejects(env.run(worker.processObject,{key}));
+   assert.deepEqual((await env.run(worker.listPage,{})).keys,[key]);
+   assert.equal([...f.objects.keys()].some(k=>k.includes('/unsupported/')),false);
+   assert.equal(f.objects.has(receiptKey(binding,search.identity,key)),false);
+ }
+ f.objects.set(key,gzipSync(row));
+ f.store.put=async()=>{throw Error('temporary outcome write failure');};
+ await assert.rejects(env.run(worker.processObject,{key}),e=>e.message==='temporary outcome write failure'&&!e.nonRetryable);
+ assert.deepEqual((await env.run(worker.listPage,{})).keys,[key]);
+});

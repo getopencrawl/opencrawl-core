@@ -1,7 +1,7 @@
 import type {ConnectorBinding, ConnectorStore, ConnectorDocument, AirbyteEnvelope, SlackFileRecord, ExtractionResult, DocumentItem} from './types.mjs';
 import {createHash} from 'node:crypto';
 import {validateBinding,documentId,digest,invalidRecord} from './scope.mjs';
-import {extractDocumentText} from './document-text.mjs';
+import {documentTextVersion,extractDocumentText} from './document-text.mjs';
 import {validId as id} from './slack-source-catalog.mjs';
 
 const hash=(bytes: Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
@@ -43,7 +43,7 @@ export async function normalizeSlackFile(binding: ConnectorBinding,envelope: Air
   result.parts=[...apiParts,...result.parts];
   if(result.parts.length>20000)invalidRecord('File part count exceeds limit');
   if(result.parts.reduce((bytes,part)=>bytes+Buffer.byteLength(part.text),0)>16*1024*1024)invalidRecord('File text exceeds limit');
-  fileVersion=digest([data.content_sha256||'',data.media_type,'document-text-v1',result.parts.map(p=>[p.path,digest(p.text)])]);
+  fileVersion=digest([data.content_sha256||'',data.media_type,documentTextVersion,result.parts.map(p=>[p.path,digest(p.text)])]);
  }
  const make=(kind: string,sourceId: string,extra: {text: string; [field: string]: unknown}): DocumentItem=>{const document: ConnectorDocument={...common,kind,sourceId,resourceVersion:fileVersion,...extra};document.contentHash=digest({...document,sourceKey:undefined});return {id:documentId(binding,kind,sourceId),document};};
  const chunks=[];
