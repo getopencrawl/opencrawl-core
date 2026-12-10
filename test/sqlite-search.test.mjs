@@ -381,3 +381,45 @@ test('Overview assigns multi-day sessions to the first event, including late imp
   assert.equal((await sessions.tokensBySessionStart({...principal,tenantId:'org_other'},{team:true,days:null,now})).total,0);
   await assert.rejects(sessions.tokensBySessionStart({...principal,captureAccess:'write'},{team:true,now}),{status:403});
 });
+
+test('SQLite search keeps the event loop responsive and aborts a slow aggregation at its timeout', async t => {
+  const {endpoint, principal} = await fixture(t);
+  const documents = createRealm({endpoint, tenantId: principal.tenantId}).collection('session');
+  const heavy = timeout => documents.search(principal, {size: 0, track_total_hits: true, ...(timeout ? {timeout} : {}),
+    query: {bool: {filter: [{term: {tenantId: principal.tenantId}}]}},
+    aggs: {sessions: {multi_terms: {terms: [{field: 'session.userId'}, {field: 'session.harness'}, {field: 'session.sessionId'}], size: 50000, order: {_key: 'asc'}},
+      aggs: {first: {min: {field: 'session.timestamp'}}, last: {max: {field: 'session.timestamp'}}, subagents: {term_count: {field: 'session.origin', value: 'subagent'}}}}}});
+  let count = 0;
+  const add = async (extra) => {
+    const items = [];
+    for (let n = 0; n < extra; n++, count++) items.push({id: 'e' + count, document: {...principal, harness: 'codex', sessionId: 's' + (count % 1500),
+      timestamp: new Date(Date.UTC(2026, 0, 1) + count * 1000).toISOString(), chunk: 0, origin: 'user', kind: 'message', text: 'alpha '.repeat(40)}});
+    for (let offset = 0; offset < items.length; offset += 1000) await documents.bulk(principal, items.slice(offset, offset + 1000));
+  };
+  let scanMs = 0;
+  for (let extra = 4000; count < 64000 && scanMs < 250; extra *= 2) {
+    await add(extra);
+    const started = performance.now();
+    await heavy();
+    scanMs = performance.now() - started;
+  }
+  assert.ok(scanMs >= 250, 'overlap-shaped aggregation was too fast to prove the timeout');
+  let settled = false, servedDuringSearch = false;
+  const server = createServer((req, res) => {res.end('ok');});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const ping = fetch('http://127.0.0.1:' + server.address().port).then(() => {servedDuringSearch = !settled;});
+  const started = performance.now();
+  await assert.rejects(heavy('40ms'), /SQLite search exceeded timeout/);
+  const timedOutMs = performance.now() - started;
+  settled = true;
+  await ping;
+  assert.equal(servedDuringSearch, true);
+  assert.ok(timedOutMs < scanMs / 2, 'timeout waited for the full aggregation');
+  const follow = performance.now();
+  const reopened = await documents.mget(principal, ['e0']);
+  assert.equal(reopened.docs[0].found, true);
+  assert.ok(performance.now() - follow < scanMs / 2, 'the cancelled scan still held the SQLite thread');
+  const page = await documents.search(principal, {size: 1, timeout: '5s', query: {match_all: {}}});
+  assert.equal(page.hits.hits.length, 1);
+});
