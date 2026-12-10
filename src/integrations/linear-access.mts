@@ -45,7 +45,7 @@ export function linearUrl(value: unknown): string {
 
 const teamFields = 'id name visibility organization { id }';
 const issueFields = `id identifier title url trashed team { ${teamFields} }`;
-const projectFields = `id name url trashed teams(first: 250, includeArchived: true) { nodes { ${teamFields} } pageInfo { hasNextPage } }`;
+const projectFields = `id name url trashed teams(first: $teamLimit, includeArchived: true) { nodes { ${teamFields} } pageInfo { hasNextPage } }`;
 const initiativeFields = 'id name url trashed visibility organization { id }';
 const fields: Record<string, {query: string; select: string}> = {
   issue: {query: 'issue', select: `${issueFields} state { name type } assignee { name } priorityLabel`},
@@ -181,7 +181,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
       }
     }
   }
-  async function describeMany(sourceIds: string[]): Promise<Map<string, LinearContext>> {
+  async function describeResources(sourceIds: string[], teamLimit: 4 | 250): Promise<Map<string, LinearContext>> {
     if (sourceIds.length > 100) throw new Error('Linear access batch exceeds 100');
     await organization();
     const result = new Map<string, LinearContext>(), histories = new Map<string, Set<string>>();
@@ -190,16 +190,19 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
       if (item.historyId) {const ids = histories.get(item.id) || new Set<string>(); ids.add(item.historyId); histories.set(item.id, ids); return [];}
       return [{...item, sourceId}];
     });
-    // Project visibility expands up to 250 teams. Twelve project aliases exceeded
-    // Linear's live query-complexity limit; keep at most five in one request while
-    // retaining twenty aliases for inexpensive reads and checking every team.
-    const cost = (kind: string) => ['project', 'project_update', 'project_milestone', 'customer_need', 'initiative_to_project'].includes(kind) ? 4 : 1;
-    for (let offset = 0; offset < ordinary.length;) {
-      let end = offset, budget = 0;
-      while (end < ordinary.length && budget + cost(ordinary[end].kind) <= 20) budget += cost(ordinary[end++].kind);
-      const batch = ordinary.slice(offset, end), variables = Object.fromEntries(batch.map((item, i) => ['id' + i, item.id]));
-      offset = end;
-      const query = `query OpenCrawlAccess(${batch.map((_, i) => `$id${i}: String!`).join(', ')}) { ${batch.map((item, i) => `r${i}: ${fields[item.kind].query}(id: $id${i}) { ${fields[item.kind].select} }`).join(' ')} }`;
+    // Refetch a truncated project from the beginning. Its full team list, parent
+    // relationships and context must come from the same fresh provider response.
+    const batchSize = teamLimit === 4 ? 20 : 5;
+    for (let offset = 0; offset < ordinary.length; offset += batchSize) {
+      const batch = ordinary.slice(offset, offset + batchSize);
+      const variables: Row = Object.fromEntries(batch.map((item, i) => ['id' + i, item.id]));
+      const declarations = batch.map((_, i) => `$id${i}: String!`);
+      const selection = batch.map((item, i) => `r${i}: ${fields[item.kind].query}(id: $id${i}) { ${fields[item.kind].select} }`).join(' ');
+      if (selection.includes('$teamLimit')) {
+        declarations.push('$teamLimit: Int!');
+        variables.teamLimit = teamLimit;
+      }
+      const query = `query OpenCrawlAccess(${declarations.join(', ')}) { ${selection} }`;
       const response = await request<GraphResponse<Record<string, Row | null>>>({endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'}, body: {query, variables}});
       checkRateLimit(response);
       if (response.status !== 200) throw new Error('Linear access failed');
@@ -214,20 +217,32 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
           if([...missing].some(alias=>typeof alias!=='string'||!/^r\d+$/.test(alias)||Number(alias.slice(1))>=batch.length))throw new Error('Unattributed Linear access failure');
           const remaining=batch.filter((_,i)=>!missing.has('r'+i));
           if(remaining.length===batch.length)throw new Error('Linear access failure did not identify a resource');
-          if(remaining.length)for(const [key,value]of await describeMany(remaining.map(item=>item.sourceId)))result.set(key,value);
+          if(remaining.length)for(const [key,value]of await describeResources(remaining.map(item=>item.sourceId), teamLimit))result.set(key,value);
           continue;
         }
         throw new Error('Linear access failed');
       }
       if (!response.data.data) throw new Error('Incomplete Linear access response');
+      const truncated: string[] = [];
       for (const [i, item] of batch.entries()) {
         const value = response.data.data['r' + i];
-        if (value?.id === item.id && allowed(item.kind, value)) result.set(item.sourceId, context(value));
+        if (value?.id !== item.id) continue;
+        const project = item.kind === 'project' ? value : row(value.project);
+        if (teamLimit === 4 && row(row(project.teams).pageInfo).hasNextPage === true) {
+          truncated.push(item.sourceId);
+        } else if (allowed(item.kind, value)) {
+          result.set(item.sourceId, context(value));
+        }
+      }
+      if (truncated.length) {
+        for (const [id, permission] of await describeResources(truncated, 250)) result.set(id, permission);
       }
     }
     await describeHistories(histories, result);
     return result;
   }
+
+  const describeMany = (sourceIds: string[]) => describeResources(sourceIds, 4);
 
   // The allowlisted upstream operation reads issue(id: $issueId).history. GraphQL
   // merges the second selection on that same issue, so the history rows and their
