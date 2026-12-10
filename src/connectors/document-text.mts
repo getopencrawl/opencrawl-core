@@ -25,7 +25,12 @@ export async function extractDocumentText(bytes: Uint8Array, {mediaType, signal,
       signal?.addEventListener('abort', abort, {once: true});
       if (signal?.aborted) abort();
       const cleanup = () => {clearTimeout(timer); signal?.removeEventListener('abort', abort);};
-      worker.once('message', (message: ExtractionResult & {error?: string}) => {cleanup(); message.error ? reject(new Error(message.error)) : resolve(message);});
+      worker.once('message', (message: ExtractionResult & {error?: string; unsupported?: boolean}) => {
+        cleanup();
+        if (message.unsupported === true) reject(Object.assign(new Error('Document text extraction failed: unsupported format; source retained for inspection'), {permanent:true}));
+        else if (message.error) reject(new Error(message.error));
+        else resolve(message);
+      });
       worker.once('error', () => {cleanup(); reject(new Error('Document parser failed'));});
       worker.once('exit', code => {cleanup(); reject(new Error('Document parser exited without a result'));});
     });

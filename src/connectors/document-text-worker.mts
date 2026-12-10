@@ -6,6 +6,7 @@ import {createHash} from 'node:crypto';
 import {pdfText} from './document-text-layout.mjs';
 
 const parts: (TextPart & {sha256: string})[] = []; let textBytes = 0;
+class UnsupportedDocument extends Error {}
 function add(path: string, text: unknown) {
   if (text === undefined || text === null || text === '') return;
   if (typeof text !== 'string') throw new Error('Invalid extracted text');
@@ -56,8 +57,15 @@ async function extract() {
       return {format:'pdf',pages:document.numPages,pagesWithText,parts,status:parts.length?'extracted':'no-text-layer'};
     } finally {await task.destroy();}
   }
-  const text = new TextDecoder('utf-8',{fatal:true}).decode(bytes);
-  if (mediaType === 'text/html' || mediaType === 'application/xhtml+xml') {
+  const html = mediaType === 'text/html' || mediaType === 'application/xhtml+xml';
+  const generic = mediaType === 'application/octet-stream';
+  if (!html && !generic && !mediaType.startsWith('text/') && !['application/json','application/xml','application/yaml'].includes(mediaType)) {
+    throw new UnsupportedDocument();
+  }
+  let text: string;
+  try {text = new TextDecoder('utf-8',{fatal:true}).decode(bytes);}
+  catch (error) {if (generic) throw new UnsupportedDocument(); throw error;}
+  if (html) {
     const {parse} = await import('parse5');
     const document = parse(text,{scriptingEnabled:false});let nodes=0;
     const fragments: string[]=[];
@@ -75,11 +83,10 @@ async function extract() {
     walk(document);add('html.text',fragments.join(''));
     return {format:'html',parts,status:parts.some(p=>p.text.trim())?'extracted':'no-text-layer'};
   }
-  const unlabeledText=mediaType==='application/octet-stream'&&!/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/u.test(text);
-  if(unlabeledText||mediaType.startsWith('text/')||['application/json','application/xml','application/yaml'].includes(mediaType)) {
-    add('text',text);return {format:'text',parts,status:text.trim()?'extracted':'no-text-layer'};
-  }
-  throw new Error('Unsupported document media type');
+  if(generic && /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/u.test(text))throw new UnsupportedDocument();
+  add('text',text);return {format:'text',parts,status:text.trim()?'extracted':'no-text-layer'};
 }
 try {parentPort!.postMessage(await extract());}
-catch {parentPort!.postMessage({error:'Document text extraction failed; source retained for inspection'});}
+catch (error) {
+  parentPort!.postMessage({error:'Document text extraction failed; source retained for inspection',unsupported:error instanceof UnsupportedDocument});
+}
