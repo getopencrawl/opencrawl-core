@@ -197,6 +197,32 @@ tested on Airbyte's declarative runtime 7.45.1; Notion does not
 load on 7.28.2, where Airbyte answers connection setup with an error. The app
 writes the reason for a failed setup to its log (`integration.provision.failed`).
 
+A fresh, operator-managed Airbyte 2.4.0 instance can lack the major-7 declarative
+runtime in its connector catalog. Check in the **Airbyte configuration
+database**. See [airbytehq/airbyte#84928](https://github.com/airbytehq/airbyte/issues/84928).
+
+```sql
+SELECT image_version, image_sha
+FROM declarative_manifest_image_version
+WHERE major_version = 7;
+```
+
+If the query returns no row, an Airbyte administrator can add the runtime
+pinned in [`dev/pins.json`](../dev/pins.json). This example uses the current pin
+and preserves an existing major-7 entry if one is registered concurrently.
+
+```sql
+INSERT INTO declarative_manifest_image_version
+    (major_version, image_version, created_at, updated_at, image_sha)
+VALUES
+    (7, '7.45.1', now(), now(),
+     'sha256:f98cd95b4263c30c76b23c67b9c43e817e4f6b000663081e91778748b50d32e1')
+ON CONFLICT (major_version) DO NOTHING;
+```
+
+Re-run the first query to confirm the runtime is registered before connecting
+a declarative source in OpenCrawl.
+
 The stack includes SeaweedFS S3, OpenSearch, and PostgreSQL-backed Temporal. Set
 `OPENCRAWL_AIRBYTE_S3_ENDPOINT` to the S3 address reachable **from Airbyte connector
 jobs**. On a separate Airbyte server, bind `OPENCRAWL_S3_BIND` to a private server
