@@ -54,6 +54,10 @@ function fixture(){
       return {status:200,data:errors.length?{data:null,errors}:{data}};
     }
     if(query.includes('OpenCrawlHistoryAccess'))return {status:200,data:{data:{r0:{...issue,history:{nodes:[{id:rows.issue_history.id}],pageInfo:{hasNextPage:false}}}}}};
+    if(query.includes('ocScopeId:'))return {status:200,data:{data:{issue:{
+      ocScopeId:issue.id,ocScopeTrashed:issue.trashed,ocScopeTeam:issue.team,
+      history:{nodes:[rows.issue_history],pageInfo:{hasNextPage:state.hasNextPage,endCursor:'next'}},
+    }}}};
     const stream=linearQueryStream(query);assert.ok(stream,'unexpected query '+query);
     const data={},path=linearRecordPath(stream);let current=data;
     for(const part of path.slice(0,-1))current=current[part]??={};
@@ -152,7 +156,7 @@ test('throttled Linear source and permission reads return no rows and preserve o
   for (const [targetQuery, stream] of [
     ['OpenCrawlOrganization', 'issues'],
     ['OpenCrawlAccess', 'issues'],
-    ['OpenCrawlHistoryAccess', 'issue_history'],
+    ['ocScopeId:', 'issue_history'],
     [queryFor('issues'), 'issues'],
   ]) {
     for (const status of [429, 200]) await t.test(`${targetQuery === queryFor('issues') ? 'source page' : targetQuery} with HTTP ${status}`, async () => {
@@ -263,7 +267,7 @@ for(const engine of ['sqlite','opensearch'])test(`${engine}: upstream records th
   active.status='disconnected';await assert.rejects(workspace.fetch(principal,{id:found.id}));
 });
 
-test('history access checks twenty parents in four bounded requests and keeps child IDs scoped to their parent', async () => {
+test('history access checks twenty parents in one bounded request and keeps child IDs scoped to their parent', async () => {
   const base = fixture(), parents = Array.from({length:20}, (_, i) => uuid(300+i)), shared = uuid(500), excluded = uuid(501);
   const counts = [];
   const access = createLinearAccess({tenantId,connectionId,workspaceId,request: async input => {
@@ -273,7 +277,7 @@ test('history access checks twenty parents in four bounded requests and keeps ch
     const data = {};
     for (let i=0;i<ids.length;i++) {
       assert.ok(query.includes(`r${i}: issue(id: $id${i})`));
-      assert.ok(query.includes(`history(first: 250, after: $after${i}, includeArchived: true)`));
+      assert.ok(query.includes(`history(first: 32, after: $after${i}, includeArchived: true)`));
       const id=variables['id'+i];
       const visible=id!==parents[0], organization=id===parents[1]?uuid(999):workspaceId;
       data['r'+i]={...base.state.rows.issues,id,team:{...base.state.rows.teams,visibility:visible?'public':'private',organization:{id:organization}},
@@ -283,7 +287,7 @@ test('history access checks twenty parents in four bounded requests and keeps ch
   }});
   const sources=parents.flatMap(id=>[shared,excluded].map(child=>`issue_history:${id}:${child}`));
   const result=await access.describeMany(sources);
-  assert.deepEqual(counts,[5,5,5,5]);
+  assert.deepEqual(counts,[20]);
   assert.deepEqual([...result.keys()],parents.slice(2).map(id=>`issue_history:${id}:${shared}`));
   assert.equal(base.calls.length,1);
 });
@@ -361,4 +365,46 @@ test('Linear archive imports bound search writes and publish chunked resources a
   assert.deepEqual(reads,[100,100,10]);
   assert.ok(writes.length<=6,'expected at most six search writes, saw '+writes.length);
   assert.equal((await pipeline.processObject({key})).status,'already-indexed');
+});
+
+test('deep Linear histories use independent cursors in groups of at most five',async()=>{
+  const base=fixture(), parents=Array.from({length:23},(_,i)=>uuid(810+i)), child=uuid(850);
+  const calls=[];
+  const access=createLinearAccess({tenantId,connectionId,workspaceId,request:async input=>{
+    const {query,variables}=input.body;
+    if(query.includes('OpenCrawlOrganization'))return base.request(input);
+    const ids=Object.keys(variables).filter(k=>/^id\d+$/.test(k)).map(k=>variables[k]);
+    const initial=variables.after0===null, size=initial?32:250, data={};
+    calls.push([size,ids.length]);
+    assert.ok(size*ids.length<=1250);
+    for(const [i,id] of ids.entries()){
+      assert.ok(query.includes(`history(first: ${size}, after: $after${i}, includeArchived: true)`));
+      assert.equal(variables['after'+i],initial?null:'next-'+id);
+      data['r'+i]={...base.state.rows.issues,id,history:{nodes:initial?[]:[{id:child}],
+        pageInfo:{hasNextPage:initial,endCursor:initial?'next-'+id:null}}};
+    }
+    return {status:200,data:{data}};
+  }});
+  const ids=parents.map(id=>`issue_history:${id}:${child}`);
+  assert.deepEqual([...(await access.describeMany(ids)).keys()],ids);
+  assert.deepEqual(calls,[[32,20],[32,3],[250,5],[250,5],[250,5],[250,5],[250,3]]);
+});
+
+test('Airbyte history pages authorize their own issue and return only the upstream page',async()=>{
+  const f=fixture(), query=queryFor('issue_history'), input={endpoint:LINEAR_API,method:'POST',body:{query,variables:{issueId,after:'cursor'}}};
+  f.state.hasNextPage=true;
+  const read=()=>f.access.read(input);
+  const publicPage=await read();
+  assert.deepEqual(publicPage.data,{data:{issue:{history:{nodes:[f.state.rows.issue_history],pageInfo:{hasNextPage:true,endCursor:'next'}}}}});
+  assert.equal(f.calls.length,2);
+  assert.equal(f.calls[1].body.query.trim().slice(0,query.length-1),query.slice(0,-1));
+  assert.deepEqual(f.calls[1].body.variables,input.body.variables);
+  f.state.rows.issues.team.visibility='private';
+  const denied=await read();
+  assert.deepEqual(denied.data.data.issue.history,{nodes:[],pageInfo:{hasNextPage:true,endCursor:'next'}});
+  f.state.rows.issues.team.visibility='public';
+  f.state.rows.issues.team.organization={id:uuid(999)};
+  assert.deepEqual((await read()).data.data.issue.history.nodes,[]);
+  await assert.rejects(f.access.read({...input,body:{query,variables:{issueId:uuid(980)}}}),/Invalid Linear issue history page/);
+  await assert.rejects(f.access.read({...input,body:{query:f.calls[1].body.query,variables:{issueId}}}),/Unsupported Linear source request/);
 });

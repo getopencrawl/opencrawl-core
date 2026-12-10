@@ -127,57 +127,57 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
     const parents = [...histories].map(([id, wanted]) => ({
       id, wanted, found: new Map<string, LinearContext>(), seen: new Set<string>(), after: null as string | null,
     }));
-    // Limit each response to five pages of 250 history IDs. Each parent owns its
-    // cursor and live visibility decision, including when later pages revoke it.
-    for (let offset = 0; offset < parents.length; offset += 5) {
-      let pending = parents.slice(offset, offset + 5);
-      while (pending.length) {
-        const vars = pending.map((_, i) => `$id${i}: String!, $after${i}: String`);
-        const fields = pending.map((_, i) => `r${i}: issue(id: $id${i}) { ${issueFields} history(first: 250, after: $after${i}, includeArchived: true) { nodes { id } pageInfo { hasNextPage endCursor } } }`);
-        const variables = Object.fromEntries(pending.flatMap((p, i) => [[`id${i}`, p.id], [`after${i}`, p.after]]));
-        const response = await request<GraphResponse<Record<string, Row | null>>>({
-          endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: {query: `query OpenCrawlHistoryAccess(${vars.join(', ')}) { ${fields.join(' ')} }`, variables},
-        });
-        checkRateLimit(response);
-        if (response.status !== 200) throw new Error('Linear history access failed');
-        if (response.data.errors?.length) {
-          const aliases = new Set(pending.map((_, i) => 'r' + i));
-          const missing = new Set<string>();
-          for (const error of response.data.errors) {
-            const alias = error.path?.[0];
-            if (error.path?.length !== 1 || typeof alias !== 'string' || !aliases.has(alias) || !missingResource(error, 'issue')) throw new Error('Linear history access failed');
-            missing.add(alias);
-          }
-          // A missing non-null issue can null the entire GraphQL response.
-          pending = pending.filter((_, i) => !missing.has('r' + i));
+    // First pages cover most issues in one read. Larger continuation pages
+    // keep deep histories bounded to five parents and 1,250 history IDs per request.
+    const continuations: typeof parents = [];
+    while (parents.length || continuations.length) {
+      const firstPage = parents.length > 0;
+      const queue = firstPage ? parents : continuations;
+      const batch = queue.splice(0, firstPage ? 20 : 5);
+      const vars = batch.map((_, i) => `$id${i}: String!, $after${i}: String`);
+      const pageSizes = batch.map(parent => firstPage ? Math.max(32, parent.wanted.size) : 250);
+      const fields = batch.map((_, i) => `r${i}: issue(id: $id${i}) { ${issueFields} history(first: ${pageSizes[i]}, after: $after${i}, includeArchived: true) { nodes { id } pageInfo { hasNextPage endCursor } } }`);
+      const variables = Object.fromEntries(batch.flatMap((p, i) => [[`id${i}`, p.id], [`after${i}`, p.after]]));
+      const response = await request<GraphResponse<Record<string, Row | null>>>({
+        endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: {query: `query OpenCrawlHistoryAccess(${vars.join(', ')}) { ${fields.join(' ')} }`, variables},
+      });
+      checkRateLimit(response);
+      if (response.status !== 200) throw new Error('Linear history access failed');
+      if (response.data.errors?.length) {
+        const aliases = new Set(batch.map((_, i) => 'r' + i));
+        const missing = new Set<string>();
+        for (const error of response.data.errors) {
+          const alias = error.path?.[0];
+          if (error.path?.length !== 1 || typeof alias !== 'string' || !aliases.has(alias) || !missingResource(error, 'issue')) throw new Error('Linear history access failed');
+          missing.add(alias);
+        }
+        // A missing non-null issue can null the entire GraphQL response.
+        queue.unshift(...batch.filter((_, i) => !missing.has('r' + i)));
+        continue;
+      }
+      const data = response.data.data;
+      if (!data) throw new Error('Incomplete Linear history access response');
+      for (const [i, parent] of batch.entries()) {
+        const alias = 'r' + i, issue = data[alias];
+        if (!Object.hasOwn(data, alias) || (issue && issue.id !== parent.id)) throw new Error('Incomplete Linear history access response');
+        if (!issue || !publicIssue(issue)) continue;
+        const h = row(issue.history), info = row(h.pageInfo);
+        if (!Array.isArray(h.nodes) || h.nodes.length > pageSizes[i]! || typeof info.hasNextPage !== 'boolean') throw new Error('Invalid Linear history access');
+        for (const entry of h.nodes) {
+          const id = name(row(entry).id);
+          if (parent.wanted.has(id)) parent.found.set(id, context(issue));
+        }
+        if (!info.hasNextPage || parent.found.size === parent.wanted.size) {
+          for (const [id, value] of parent.found) result.set(`issue_history:${parent.id}:${id}`, value);
           continue;
         }
-        const data = response.data.data;
-        if (!data) throw new Error('Incomplete Linear history access response');
-        const nextPage: typeof pending = [];
-        for (const [i, parent] of pending.entries()) {
-          const alias = 'r' + i, issue = data[alias];
-          if (!Object.hasOwn(data, alias) || (issue && issue.id !== parent.id)) throw new Error('Incomplete Linear history access response');
-          if (!issue || !publicIssue(issue)) continue;
-          const h = row(issue.history), info = row(h.pageInfo);
-          if (!Array.isArray(h.nodes) || typeof info.hasNextPage !== 'boolean') throw new Error('Invalid Linear history access');
-          for (const entry of h.nodes) {
-            const id = name(row(entry).id);
-            if (parent.wanted.has(id)) parent.found.set(id, context(issue));
-          }
-          if (!info.hasNextPage || parent.found.size === parent.wanted.size) {
-            for (const [id, value] of parent.found) result.set(`issue_history:${parent.id}:${id}`, value);
-            continue;
-          }
-          const next = name(info.endCursor);
-          if (!next || parent.seen.has(next)) throw new Error('Linear history pagination did not advance');
-          if (parent.seen.size >= 999) throw new Error('Linear history access exceeded its bound');
-          parent.seen.add(next);
-          parent.after = next;
-          nextPage.push(parent);
-        }
-        pending = nextPage;
+        const next = name(info.endCursor);
+        if (!next || parent.seen.has(next)) throw new Error('Linear history pagination did not advance');
+        if (parent.seen.size >= 1000) throw new Error('Linear history access exceeded its bound');
+        parent.seen.add(next);
+        parent.after = next;
+        continuations.push(parent);
       }
     }
   }
@@ -228,6 +228,30 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
     await describeHistories(histories, result);
     return result;
   }
+
+  // The allowlisted upstream operation reads issue(id: $issueId).history. GraphQL
+  // merges the second selection on that same issue, so the history rows and their
+  // parent's visibility come from one provider response on every cursor page.
+  async function readHistoryPage(query: string, variables: Row) {
+    linearId(variables.issueId);
+    const scope = 'issue(id: $issueId) { ocScopeId: id ocScopeTrashed: trashed ocScopeTeam: team { visibility organization { id } } }';
+    const scopedQuery = query.trimEnd().slice(0, -1) + scope + ' }';
+    const response = await request<GraphResponse<{issue: Row}>>({
+      endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: {query: scopedQuery, variables},
+    });
+    checkRateLimit(response);
+    if (response.status !== 200 || response.data?.errors?.length) {
+      return {...response, data: {...response.data, data: null}};
+    }
+    const issue = row(response.data?.data?.issue), history = row(issue.history);
+    if (issue.ocScopeId !== variables.issueId || !Array.isArray(history.nodes) || history.nodes.length > 50) {
+      throw new Error('Invalid Linear issue history page');
+    }
+    for (const node of history.nodes) linearId(row(node).id);
+    const allowed = publicIssue({id: issue.ocScopeId, trashed: issue.ocScopeTrashed, team: issue.ocScopeTeam});
+    return {...response, data: {data: {issue: {history: {...history, nodes: allowed ? history.nodes : []}}}}};
+  }
   async function read({endpoint, method, query = {}, headers = {}, body}: ProxyRequest): Promise<ProxyResponse<unknown>> {
     const input = row(body), stream = linearQueryStream(input.query), variables = row(input.variables);
     if (endpoint !== LINEAR_API || method !== 'POST' || Object.keys(query).length || Object.keys(headers).length || !stream ||
@@ -240,6 +264,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
       if (Object.keys(filter).length !== 1 || Object.keys(updated).length !== 1 || typeof updated.gte !== 'string' || !Number.isFinite(Date.parse(updated.gte))) throw new Error('Invalid Linear incremental cursor');
     }
     await organization();
+    if (stream === 'issue_history') return readHistoryPage(String(input.query), variables);
     const response = await request<GraphResponse<unknown>>({endpoint: LINEAR_API, method: 'POST', headers: {'Content-Type': 'application/json'}, body});
     checkRateLimit(response);
     // Upstream must see errors as failures even when Linear also returns partial data.
@@ -252,7 +277,7 @@ export function createLinearAccess({tenantId, connectionId, workspaceId, request
       if(!Array.isArray(nodes)||nodes.length>250)throw new Error('Invalid Linear source page');
       const identities=nodes.map(value=>{
         const id=row(value).id;linearId(id);
-        return stream==='issue_history'?`issue_history:${variables.issueId}:${id}`:`${LINEAR_KINDS[stream]}:${id}`;
+        return `${LINEAR_KINDS[stream]}:${id}`;
       });
       const allowed=await describeMany(identities);
       // Preserve the original cursor even when every row is excluded.
