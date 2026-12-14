@@ -1,5 +1,5 @@
 """The GitHub source's git side, against a local repository (no network, no Airbyte)."""
-import copy, logging, os, subprocess, sys, tempfile, types, unittest
+import copy, json, logging, os, subprocess, sys, tempfile, types, unittest
 from unittest.mock import patch
 from pathlib import Path
 
@@ -99,6 +99,36 @@ class GitSideTest(unittest.TestCase):
         self.assertIsNone(files['logo.bin']['content'])
         tags = [r for s, r in [(i[0], i[1]) for i in out if i[0] != '$state'] if s == 'tags']
         self.assertEqual(tags[0]['message'].strip(), 'release one')
+
+    def test_large_commit_keeps_sync_records_within_the_byte_budget(self):
+        vendor = self.origin / 'vendor'
+        vendor.mkdir()
+        for index in range(40):
+            (vendor / f'dependency-{index:02d}.txt').write_text('"quoted" \\ entrée\n', encoding='utf-8')
+        o = str(self.origin)
+        sh(o, 'git', 'add', 'vendor')
+        sh(o, 'git', 'commit', '-qm', 'vendor dependencies')
+        (self.origin / 'renamed.txt').write_text('two\n')
+        sh(o, 'git', 'commit', '-qam', 'edit after vendoring')
+
+        limit = 3_000
+        with patch.object(source, 'MAX_COMMIT_DATA_BYTES', limit):
+            out = self.reader({}, selected=('commits',))
+        commits = [item[1] for item in out if item[0] == 'commits']
+        by_message = {commit['message']: commit for commit in commits}
+        large = by_message['vendor dependencies']
+        self.assertLessEqual(len(json.dumps(large).encode('utf-8')), limit)
+        self.assertTrue(large['files_truncated'])
+        self.assertEqual((large['additions'], large['deletions']), (40, 0))
+        self.assertGreater(len(large['files']), 0)
+        self.assertLess(len(large['files']), 40)
+        self.assertEqual([entry['path'] for entry in large['files']],
+                         [f'vendor/dependency-{index:02d}.txt' for index in range(len(large['files']))])
+        self.assertIn('+"quoted" \\ entrée', large['files'][0]['patch'])
+        later = by_message['edit after vendoring']
+        self.assertFalse(later['files_truncated'])
+        self.assertIn('+two', later['files'][0]['patch'])
+        self.assertIn(later['sha'], out[-1][3]['tips'])
 
     def test_next_sync_sends_only_new_commits_and_changed_files(self):
         state = {}

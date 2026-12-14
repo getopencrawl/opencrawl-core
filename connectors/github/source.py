@@ -28,6 +28,9 @@ EPOCH = '2000-01-01T00:00:00Z'
 # Pull requests and discussions are read newest first and stop at the previous sync's cursor;
 # the lookback covers clock skew and edits that land while a sync runs.
 LOOKBACK = timedelta(minutes=10)
+# The indexer accepts 16 MiB per JSONL line. Leave room for the Airbyte
+# destination envelope around the serialized commit data.
+MAX_COMMIT_DATA_BYTES = 15 * 1024 * 1024
 
 SPEC = {
     'documentationUrl': 'https://docs.github.com/en/apps',
@@ -59,7 +62,7 @@ STREAMS = {
     'repositories': (['id'], None, _schema(id='integer', full_name='string', private='boolean', default_branch='string', updated_at='string')),
     'branches': (['repository', 'name'], None, _schema(name='string', sha='string', default='boolean')),
     'tags': (['repository', 'name'], None, _schema(name='string', sha='string', message='string')),
-    'commits': (['repository', 'sha'], ['committer_date'], _schema(sha='string', message='string', committer_date='string', files='array')),
+    'commits': (['repository', 'sha'], ['committer_date'], _schema(sha='string', message='string', committer_date='string', files='array', files_truncated='boolean')),
     'files': (['repository', 'path', 'commit_sha'], ['commit_sha'], _schema(path='string', content='string', commit_sha='string', deleted='boolean')),
     'pull_requests': (['repository', 'number'], ['updated_at'], _schema(number='integer', title='string', body='string', updated_at='string', reviews='array', files='array')),
     'issues': (['repository', 'number'], ['updated_at'], _schema(number='integer', title='string', body='string', updated_at='string')),
@@ -247,10 +250,20 @@ class Git:
         for path, chunk in self._split_patch(patch[:max_patch].decode(errors='replace')):
             if path in files:
                 files[path]['patch'] = chunk
-        return {'sha': sha, 'tree': tree, 'parents': parents, 'message': message.rstrip('\n'),
-                'author_name': an, 'author_email': ae, 'author_date': iso(parse(ad)), 'committer_name': cn, 'committer_email': ce, 'committer_date': iso(parse(cd)),
-                'additions': sum(f['additions'] or 0 for f in files.values()), 'deletions': sum(f['deletions'] or 0 for f in files.values()),
-                'files': list(files.values()), 'patch_truncated': truncated}
+        record = {'sha': sha, 'tree': tree, 'parents': parents, 'message': message.rstrip('\n'),
+                  'author_name': an, 'author_email': ae, 'author_date': iso(parse(ad)), 'committer_name': cn, 'committer_email': ce, 'committer_date': iso(parse(cd)),
+                  'additions': sum(f['additions'] or 0 for f in files.values()), 'deletions': sum(f['deletions'] or 0 for f in files.values()),
+                  'files': [], 'patch_truncated': truncated, 'files_truncated': False}
+        # Count escaped JSON, including per-file patches and the array separators.
+        # The default ASCII escaping also bounds the equivalent UTF-8 JSON.
+        size = len(json.dumps({'repository': self.full_name, **record}))
+        for entry in files.values():
+            size += len(json.dumps(entry)) + (2 if record['files'] else 0)
+            if size > MAX_COMMIT_DATA_BYTES:
+                record['files_truncated'] = True
+                break
+            record['files'].append(entry)
+        return record
 
     @staticmethod
     def _numstat(out):
