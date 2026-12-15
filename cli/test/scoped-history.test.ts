@@ -85,3 +85,24 @@ test('snapshot parsing refuses a rewritten block before forwarding its bytes',as
   expect((await read.next()).value?.length).toBe(43);
   await expect(read.next()).rejects.toThrow('changed');
 });
+
+test('history list keeps Claude sessions whose transcript starts with a summary record',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'oc-history-summary-'));
+  try{
+    const claude=join(dir,'claude'),project=join(dir,'app'),projects=join(claude,'projects','native');
+    for(const path of [project,projects])mkdirSync(path,{recursive:true});
+    const msg=(id:string,cwd=project)=>JSON.stringify({type:'user',uuid:'u-'+id,message:{role:'user',content:'hi'},sessionId:id,cwd,timestamp:'2026-01-02T00:00:00.000Z'})+'\n';
+    // Resumed/compacted Claude transcripts begin with a summary that carries no sessionId.
+    const summary=JSON.stringify({type:'summary',summary:'Earlier work',leafUuid:'leaf-1'})+'\n';
+    writeFileSync(join(projects,'plain.jsonl'),msg('plain'));
+    writeFileSync(join(projects,'resumed.jsonl'),summary+msg('resumed'));
+    writeFileSync(join(projects,'elsewhere.jsonl'),summary+msg('elsewhere',project+'-sibling'));
+    writeFileSync(join(projects,'orphan.jsonl'),summary);
+    const proc=Bun.spawn([process.execPath,join(import.meta.dir,'../src/cli.ts'),'history','list','--limit','10','--project',project,'--json'],
+      {env:{...process.env,OPENCRAWL_CONFIG_HOME:join(dir,'config'),OPENCRAWL_API_URL:'https://example.invalid',CLAUDE_CONFIG_DIR:claude,CODEX_HOME:join(dir,'codex')},stdout:'pipe',stderr:'pipe'});
+    const out=(await new Response(proc.stdout).json()).data;
+    expect(await proc.exited).toBe(0);
+    expect(out.filesScanned).toBe(4);
+    expect(out.sessions.map((s:any)=>s.sessionId).sort()).toEqual(['plain','resumed']);
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});

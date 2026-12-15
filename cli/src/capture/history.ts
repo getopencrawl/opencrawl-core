@@ -55,8 +55,11 @@ async function inspect(file:HistoryFile,config:CaptureConfig|null,project:string
     // Only records the capture adapter can ingest may make a session eligible.
     const event=parseRecord(file.harness,record,0);
     if(!event)continue;
-    if(typeof sessionId!=='string'||!sessionId)return null;
-    if(cwd!==checkedCwd||sessionId!==checkedId){
+    if(typeof sessionId!=='string'||!sessionId){
+      // Resumed Claude transcripts begin with a summary record that carries no
+      // session ID. Defer its eligibility check until a later record names it.
+      if(file.harness!=='claude-code')return null;
+    }else if(cwd!==checkedCwd||sessionId!==checkedId){
       if(!inHistoryProject(cwd,project)||config&&captureExcluded(config,{harness:file.harness,sessionId,cwd}))return null;
       checkedCwd=cwd;checkedId=sessionId;
     }
@@ -65,6 +68,7 @@ async function inspect(file:HistoryFile,config:CaptureConfig|null,project:string
     if(Number.isFinite(value))lastTime=Math.max(lastTime,value);
   }
   if(!complete||!hasEvent||!sessionId)return null;
+  if((cwd!==checkedCwd||sessionId!==checkedId)&&(!inHistoryProject(cwd,project)||config&&captureExcluded(config,{harness:file.harness,sessionId,cwd})))return null;
   return {...file,sessionId,cwd:firstCwd,lastActiveAt:new Date(Number.isFinite(lastTime)?lastTime:file.mtimeMs).toISOString(),blocks};
 }
 
