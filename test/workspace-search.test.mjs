@@ -150,3 +150,22 @@ test('partial OpenSearch shard responses cannot masquerade as complete searches'
     assert.equal(result.partial,true);assert.equal(result.coverage[0].state,'unavailable');
   }
 });
+
+test('legacy dedupe=false inspects every chunk through browse and real MCP tools too', async t => {
+  const hits=[hit('a',{eventId:'e',text:'first evidence',timestamp:'2026-01-01T00:00:00Z'}),hit('b',{eventId:'e',text:'second evidence',timestamp:'2026-01-01T00:00:01Z'})];
+  const search=createWorkspaceSearch({sessions:{search:async()=>({total:2,hits})}});
+  assert.equal((await search.search(principal,{query:'evidence',source:'sessions',dedupe:false})).results.length,2);
+  assert.equal((await search.browse(principal,{source:'sessions',dedupe:false})).results.length,2);
+  assert.equal((await search.browse(principal,{source:'sessions'})).results.length,1);
+  assert.equal((await search.browse(principal,{source:'sessions',dedupe:false,groupBy:'resource'})).results.length,1);
+  const probe=createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));const port=probe.address().port;await new Promise(r=>probe.close(r));
+  const origin=`http://127.0.0.1:${port}`, token='local-search-token-'.repeat(3);
+  const server=standaloneMcp({origin,token,principal,search});await new Promise(r=>server.listen(port,'127.0.0.1',r));
+  t.after(()=>new Promise(r=>server.close(r)));
+  const client=new Client({name:'dedupe-compat-test',version:'1'});
+  await client.connect(new StreamableHTTPClientTransport(new URL(origin+'/mcp'),{requestInit:{headers:{authorization:'Bearer '+token}}}));t.after(()=>client.close());
+  for(const name of ['opencrawl_search_v1','opencrawl_search','search'])
+    assert.equal((await client.callTool({name,arguments:{query:'evidence',source:'sessions',dedupe:false}})).structuredContent.results.length,2,name);
+  assert.equal((await client.callTool({name:'opencrawl_browse',arguments:{source:'sessions',dedupe:false}})).structuredContent.results.length,2);
+  assert.equal((await client.callTool({name:'opencrawl_search_v1',arguments:{query:'evidence',source:'sessions'}})).structuredContent.results.length,1);
+});
