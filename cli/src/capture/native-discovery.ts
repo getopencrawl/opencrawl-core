@@ -173,21 +173,40 @@ export function transcriptWorkspace(registration: DaemonRegistration,config: Cap
     return;
   }
   if (!['claude-code','codex'].includes(registration.harness)) return;
+  const workspace = (line: string) => {
+    let row;
+    try { row = JSON.parse(line); } catch { return; }
+    if (!row || typeof row !== 'object') return;
+    const cwd = registration.harness === 'codex'
+      ? row.type === 'session_meta' && row.payload?.id === registration.sessionId && row.payload.cwd
+      : row.sessionId === registration.sessionId && row.cwd;
+    if(registration.harness==='codex'&&row.type==='session_meta'&&row.payload?.id===registration.sessionId){
+      const parent=row.payload.forked_from_id??row.payload.source?.subagent?.thread_spawn?.parent_thread_id;
+      if(typeof parent==='string'&&validId.test(parent))registration.parentSessionId=parent;
+    }
+    if (typeof cwd === 'string') return cwd;
+  };
   const fd = openSync(registration.path,constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
-    const buf = Buffer.alloc(64 * 1024);
-    const bytes = readSync(fd,buf,0,buf.length,0);
-    for (const line of buf.subarray(0,bytes).toString('utf8').split('\n')) {
-      let row;
-      try { row = JSON.parse(line); } catch { continue; }
-      const cwd = registration.harness === 'codex'
-        ? row.type === 'session_meta' && row.payload?.id === registration.sessionId && row.payload.cwd
-        : row.sessionId === registration.sessionId && row.cwd;
-      if(registration.harness==='codex'&&row.type==='session_meta'&&row.payload?.id===registration.sessionId){
-        const parent=row.payload.forked_from_id??row.payload.source?.subagent?.thread_spawn?.parent_thread_id;
-        if(typeof parent==='string'&&validId.test(parent))registration.parentSessionId=parent;
+    // A pasted first prompt or Codex's embedded instructions can make the first
+    // cwd-bearing line exceed one read. Scan whole lines within the same 1 MiB
+    // budget as the capture header reader; stop at the first match.
+    const limit = 1024 * 1024, buf = Buffer.alloc(64 * 1024);
+    let pending = Buffer.alloc(0), position = 0;
+    while (position < limit) {
+      const bytes = readSync(fd,buf,0,Math.min(buf.length,limit-position),position);
+      if (!bytes) {
+        const cwd = pending.length ? workspace(pending.toString('utf8')) : undefined;
+        if (cwd) return cwd;
+        break;
       }
-      if (typeof cwd === 'string') return cwd;
+      position += bytes;
+      pending = Buffer.concat([pending,buf.subarray(0,bytes)]);
+      for (let newline = pending.indexOf(10); newline >= 0; newline = pending.indexOf(10)) {
+        const cwd = workspace(pending.subarray(0,newline).toString('utf8'));
+        if (cwd) return cwd;
+        pending = pending.subarray(newline + 1);
+      }
     }
   } finally { closeSync(fd); }
 }
