@@ -7,6 +7,7 @@ import {installCapture,uninstallCapture} from '../src/capture/install.ts';
 import {recordDaemonHook,runCaptureDaemon,daemonDir} from '../src/capture/daemon.ts';
 import {captureDir,readCaptureConfig,spoolDaemonEvent,captureTranscript,captureStatus,flushCaptureWork,syncCaptures,captureCursorNotice} from '../src/capture/runtime.ts';
 import {purgeLocalCapture} from '../src/capture/controls.ts';
+import {transcriptWorkspace} from '../src/capture/native-discovery.ts';
 import {hash} from '../src/capture/parse.ts';
 import {randomUUID} from 'node:crypto';
 import {atomicJson,withSessionLock} from '../src/session.ts';
@@ -1063,3 +1064,31 @@ isolatedTest('Claude user prompt repairs a missed initial session notice without
   expect(JSON.stringify(f.batches)).toContain('synthetic one');
   await f.stop();
 }));
+
+test('discovery reads the workspace from a first record larger than 64 KiB',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'oc-discovery-workspace-'));
+  try{
+    const project=join(dir,'app'),claude=join(dir,'claude','projects','p'),codex=join(dir,'codex','sessions','2026','01','02');
+    for(const path of [project,claude,codex])mkdirSync(path,{recursive:true});
+    const owner={tenantId:'t',userId:'u'};
+    const config:any={api:'https://x',installationId:'i',owner,roots:{'claude-code':join(dir,'claude'),codex:join(dir,'codex')},exclusions:{projects:[join(dir,'secret')],sessions:[]}};
+    const registration=(harness:string,sessionId:string,path:string):any=>({harness,sessionId,path,at:0,api:config.api,installationId:'i',owner});
+    for(const size of [1000,70000,900000]){
+      // A large pasted first prompt makes Claude's first cwd-bearing line long.
+      const id='large-'+size,path=join(claude,id+'.jsonl');
+      writeFileSync(path,JSON.stringify({type:'user',sessionId:id,cwd:project,message:{role:'user',content:'x'.repeat(size)}})+'\n');
+      expect(transcriptWorkspace(registration('claude-code',id,path),config)).toBe(project);
+    }
+    // Codex session_meta embeds the base instructions, which can exceed 64 KiB.
+    const id='0199aaaa-bbbb-cccc-dddd-eeeeeeeeeeee',parent='0199ffff-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const path=join(codex,'rollout-2026-01-02T00-00-00-'+id+'.jsonl');
+    writeFileSync(path,JSON.stringify({type:'session_meta',payload:{id,cwd:project,forked_from_id:parent,base_instructions:{text:'i'.repeat(70000)}}})+'\n');
+    const codexRegistration=registration('codex',id,path);
+    expect(transcriptWorkspace(codexRegistration,config)).toBe(project);
+    expect(codexRegistration.parentSessionId).toBe(parent);
+    // Beyond the bounded header budget the lookup still fails closed.
+    const huge=join(claude,'huge.jsonl');
+    writeFileSync(huge,JSON.stringify({type:'user',sessionId:'huge',cwd:project,message:{role:'user',content:'x'.repeat(1100000)}})+'\n');
+    expect(transcriptWorkspace(registration('claude-code','huge',huge),config)).toBeUndefined();
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
