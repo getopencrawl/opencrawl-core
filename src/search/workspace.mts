@@ -38,7 +38,7 @@ const searchOptions = z.strictObject({
   facets: z.array(z.enum(facetNames)).max(facetNames.length).default([]).describe('Facet counts over authorized candidates only; bounded, not exhaustive corpus totals.'),
   select: z.array(z.enum(['title','text','url','provenance'])).max(4).default(['title','text','url','provenance']).describe('Response fields to return. id and source are always included. Omit text for cheap discovery, then fetch.'),
   excerptChars: z.number().int().min(100).max(2000).default(800),
-  groupBy: z.enum(['none','resource','session']).default('resource').describe('resource keeps the best passage per session event, memory file, or connector document. session also groups whole sessions. none returns every passage.'),
+  groupBy: z.enum(['none','resource','session']).optional().describe('Default resource (none when dedupe=false). resource keeps the best passage per session event, memory file, or connector document. session also groups whole sessions. none returns every passage.'),
 });
 const sessionSourceMatches = (input: {sessionId?: string; source: string}) => !input.sessionId || input.source === 'sessions';
 const timelineOrder = z.enum(['newest','oldest']);
@@ -107,8 +107,9 @@ export function createWorkspaceSearch({links,publicUrl,currentCapture,capturePai
     const parsed = workspaceSearchSchema.safeParse(input);
     if (!parsed.success) fail(400, 'Invalid search request. Check query, source, match, filters, order, facets, select, excerptChars, sessionId, currentSession, includeCurrentSession, includeToolOutputs, limit, dedupe, groupBy and cursor. Use filters.after/before with keywords. Time ordering requires an empty query.');
     // Preserve the original dedupe=false inspection contract for older clients.
-    if(!parsed.data.dedupe&&(input as {groupBy?:unknown}).groupBy===undefined)parsed.data.groupBy='none';
-    const {cursor, ...query} = parsed.data;
+    // Resolve after parsing: MCP and browse pass already-parsed arguments.
+    const {cursor, ...options} = parsed.data;
+    const query = {...options, groupBy: options.groupBy ?? (options.dedupe ? 'resource' : 'none')};
     if (!query.currentSession && principal.owner?.provider === 'devin')
       query.currentSession = currentSessionSchema.parse({harness: 'devin', sessionId: principal.owner.sessionId});
     const fingerprint = hash([principal.tenantId, principal.userId, query]);
