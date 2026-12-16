@@ -22,3 +22,12 @@ test('embedded shorter fences and apparent closers with trailing text stay insid
     assert.ok(chunks.some(c=>c.text.includes(code)));
   }
 });
+test('CRLF fenced blocks stay intact, including embedded shorter fences',()=>{
+  for(const [marker,apparentCloser] of [['```','plain line'],['````','```'],['~~~~','~~~~ not a closing fence']]){
+    const code=marker+'markdown\r\n'+('before\r\n').repeat(180)+apparentCloser+'\r\n\r\n'+('after\r\n').repeat(120)+marker+'\r\n';
+    const text='Introduction.\r\n\r\n'.repeat(60)+code+'\r\nClosing paragraphs.\r\n'.repeat(300);
+    const chunks=passages(text);
+    assert.equal(chunks.map(c=>c.text).join(''),text);
+    assert.ok(chunks.some(c=>c.text.includes(code)));
+  }
+});

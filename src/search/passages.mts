@@ -8,7 +8,7 @@ export function passages(text:string,target=3000,maximum=6000):TextPassage[] {
   if(!text)return [{text:'',start:0,end:0}];
   const boundaries:Array<{end:number;paragraph:boolean;inFence:boolean}>=[];
   let fence:{marker:string;length:number}|null=null;
-  for(const m of text.matchAll(/.*(?:\n|$)/g)) {
+  for(const m of text.matchAll(/[^\n]*(?:\n|$)/g)) {
     if(!m[0])continue;
     const marker=/^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)/.exec(m[0]);
     if(marker){
