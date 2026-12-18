@@ -36,7 +36,11 @@ export function claudeMcpTool(event: JsonObject, api: string): string | undefine
     } finally { closeSync(fd); }
     if (server.source === 'local') {
       if (typeof project !== 'string' || !object(config) || !object(config.projects)) return;
-      config = config.projects[project];
+      const projects = config.projects;
+      const key = !Object.hasOwn(projects, project) && /^[a-z]:\\/i.test(project)
+        ? project.replaceAll('\\', '/')
+        : project;
+      config = Object.hasOwn(projects, key) ? projects[key] : undefined;
     }
     if (!object(config) || !object(config.mcpServers) || !Object.hasOwn(config.mcpServers, server.name)) return;
     const target = config.mcpServers[server.name];

@@ -13,9 +13,9 @@ test('Claude resolves renamed MCP connections by their actual scoped destination
   Object.assign(process.env, env);
   const api = 'https://team.example', endpoint = api + '/mcp';
   const relay = 'http://127.0.0.1:17323/identity/' + [api,endpoint].map(v => Buffer.from(v).toString('base64url')).join('/');
-  const write = (name:string, url:string) => writeFileSync(join(dir,'.claude.json'), JSON.stringify({
+  const write = (name:string, url:string, project=dir) => writeFileSync(join(dir,'.claude.json'), JSON.stringify({
     mcpServers:{[name]:{type:'http',url}},
-    projects:{[dir]:{mcpServers:{[name]:{type:'http',url:endpoint}}}},
+    projects:{[project]:{mcpServers:{[name]:{type:'http',url:endpoint}}}},
   }));
   async function call(name:string, source='user', tool='board_sync') {
     const tool_name = 'mcp__' + name.replace(/[^a-zA-Z0-9_-]/g,'_') + '__' + tool;
@@ -39,6 +39,13 @@ test('Claude resolves renamed MCP connections by their actual scoped destination
     writeFileSync(join(dir,'.mcp.json'),JSON.stringify({mcpServers:{EntirelyDifferent:{type:'http',url:'https://other.example/mcp'}}}));
     expect(await call('EntirelyDifferent','project')).toBeUndefined();
     expect(await call('EntirelyDifferent','local')).toEqual(changed);
+    const windowsProject = 'C:\\Users\\example\\project';
+    process.env.CLAUDE_PROJECT_DIR = windowsProject;
+    write('EntirelyDifferent', relay, 'C:/Users/example/project');
+    expect(await call('EntirelyDifferent','local')).toEqual(changed);
+    write('EntirelyDifferent', relay, 'C:/Users/example/other-project');
+    expect(await call('EntirelyDifferent','local')).toBeUndefined();
+    process.env.CLAUDE_PROJECT_DIR = dir;
     delete process.env.OPENCRAWL_AUTH;
     expect(await call('EntirelyDifferent')).toBeUndefined();
     for (const wrong of ['https://other.example/mcp',endpoint+'?forward=true',relay.replace('17323','17324'),relay+'/extra']) {
