@@ -38,13 +38,29 @@ comes next. Works with Claude Code and Codex; other MCP clients can search too.
 
 ## Quickstart
 
-Start a local development preview from unstable `main` ([setup guide](dev/README.md)):
+### Prerequisites
+
+- **Platform** — Linux or macOS on x86_64 or ARM64. The development installer
+  does not support native Windows.
+- **Hardware** — For `--no-airbyte`, allow 4 CPUs, 8 GiB of RAM and 20 GiB of
+  free disk space.
+- **Docker** — On macOS, install and start Docker Desktop or Colima. On Ubuntu
+  24.04, the installer can install Docker and Compose automatically. On other
+  Linux distributions, install Docker and Compose first.
+
+### Start the preview
+
+Run these commands to try the unstable `main` branch. See the [setup guide](dev/README.md)
+for more options.
 
 ```sh
 git clone https://github.com/getopencrawl/opencrawl-core.git
 cd opencrawl-core
 ./dev/up --no-airbyte
 ```
+
+To skip the OpenSearch container, add `--sqlite` on the first run. The installer
+remembers your [search backend choice](docs/search-backends.md) for future starts.
 
 Open **http://localhost:8092**, sign in with the login printed in your terminal,
 and paste the onboarding setup prompt into your coding agent.
