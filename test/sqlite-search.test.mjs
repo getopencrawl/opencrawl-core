@@ -266,6 +266,38 @@ test('SQLite supports library and usage aggregations', async t => {
   assert.equal(groups.aggregations.sessions.buckets[0].records.hits.hits[0]._source.corpus, 'session');
 });
 
+test('SQLite bucket summaries count each matching document once when bucket keys repeat', async t => {
+  const {endpoint, principal} = await fixture(t);
+  const collection = createRealm({endpoint, tenantId: principal.tenantId}).collection('session');
+  await collection.bulk(principal, [
+    {id: 'first', document: {...principal, text: 'one', sessionId: 's1', toolNames: ['exec', 'exec', 'search'], capturedTokens: 5}},
+    {id: 'second', document: {...principal, text: 'two', sessionId: 's1', toolNames: ['exec'], capturedTokens: 5}},
+    {id: 'third', document: {...principal, text: 'three', sessionId: 's2', toolNames: ['search', 'search'], capturedTokens: 9}},
+    {id: 'no-count', document: {...principal, text: 'four', sessionId: 's2', toolNames: ['search', 'search']}},
+    {id: 'excluded', document: {...principal, text: 'five', sessionId: 'other', toolNames: ['exec', 'exec'], capturedTokens: 100}},
+  ], {refresh: true});
+
+  const summaries = {tokens: {sum: {field: 'session.capturedTokens'}}, counted: {value_count: {field: 'session.capturedTokens'}}};
+  const terms = {field: 'session.toolNames', order: {_key: 'asc'}};
+  const multiTerms = {terms: [{field: 'session.toolNames'}, {field: 'session.sessionId'}], order: {_key: 'asc'}};
+  const {aggregations} = await collection.search(principal, {
+    size: 0, query: {bool: {must_not: [{term: {'session.sessionId': 'other'}}]}},
+    aggs: {
+      tools: {terms, aggs: summaries},
+      groups: {multi_terms: multiTerms, aggs: summaries},
+      recursive: {terms, aggs: {...summaries, examples: {top_hits: {size: 1}}}},
+    },
+  });
+  const metrics = bucket => [bucket.key, bucket.doc_count, bucket.tokens.value, bucket.counted.value];
+  assert.deepEqual(aggregations.tools.buckets.map(metrics), [
+    ['exec', 2, 10, 2], ['search', 3, 14, 2],
+  ]);
+  assert.deepEqual(aggregations.groups.buckets.map(metrics), [
+    [['exec', 's1'], 2, 10, 2], [['search', 's1'], 1, 5, 1], [['search', 's2'], 2, 9, 1],
+  ]);
+  assert.deepEqual(aggregations.recursive.buckets.map(metrics), aggregations.tools.buckets.map(metrics));
+});
+
 test('SQLite memory snapshots activate, replace removed files and reject stale replay', async t => {
   const {endpoint, principal} = await fixture(t), store = memorySessionStore(), prefix = 'capture-v1';
   const search = createSessionSearch({endpoint, store, prefix}), workspace = createWorkspaceSearch({sessions: search});

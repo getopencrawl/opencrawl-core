@@ -42,7 +42,7 @@ export function aggregate(db: DatabaseSync, fts: string, where: Sql, score: Sql,
       // Scalar group summaries run in the same SQL statement. Avoid one extra
       // full-corpus query per metric per bucket for large exact span reports.
       const summaries: Array<{name: string; sql: string; args: Sql['args']; date: boolean}> = [];
-      let inline = true;
+      let inline = true, additiveSummary = false;
       for (const [name, raw] of Object.entries(childSpecs)) {
         const metric = object(raw), types = Object.keys(metric), type = types[0];
         if (types.length !== 1 || !['min', 'max', 'term_count', 'sum', 'value_count'].includes(type)) {inline = false; break;}
@@ -51,6 +51,7 @@ export function aggregate(db: DatabaseSync, fts: string, where: Sql, score: Sql,
           const predicate = new QueryCompiler(fts).query({term: {[field]: value}}, false);
           summaries.push({name, sql: `count(DISTINCT CASE WHEN ${predicate.sql} THEN d.rowid END)`, args: predicate.args, date: false});
         } else if (type === 'sum' || type === 'value_count') {
+          additiveSummary = true;
           const opts = object(metric[type]); keys(opts, ['field']); const f = field(opts.field);
           const aggregate = type === 'sum' ? 'sum(m.value)' : 'count(m.value)';
           summaries.push({name, sql: `sum(coalesce((SELECT ${aggregate} FROM json_each(d.document, '${f.path}') m),0))`, args: [], date: false});
@@ -80,10 +81,17 @@ export function aggregate(db: DatabaseSync, fts: string, where: Sql, score: Sql,
       if (type === 'multi_terms' && excluded.length) unsupported('multi_terms exclude');
       const exclusion = excluded.length ? ' AND j0.value NOT IN (' + excluded.map(() => '?').join(',') + ')' : '';
       const args = [...where.args, ...excluded];
-      const from = `FROM documents d, ${joins} WHERE ${where.sql} AND ${present}${exclusion} GROUP BY ${group}`;
+      const from = `FROM documents d, ${joins} WHERE ${where.sql} AND ${present}${exclusion}`;
+      // Repeated array entries must not add the same document's metrics twice.
+      // Skip the duplicate lookup for scalars and the first array entry.
+      const distinctMembership = inline && additiveSummary ? fields.map((f, i) =>
+        ` AND CASE WHEN j${i}.key IS NULL OR j${i}.key = 0 THEN 1
+          ELSE NOT EXISTS (SELECT 1 FROM json_each(d.document, '${f.path}') earlier
+            WHERE earlier.key < j${i}.key AND earlier.value = j${i}.value) END`).join('') : '';
       const base = `SELECT ${keyColumns.join(',')}, count(DISTINCT d.rowid) AS n`;
-      const sql = base + (inline ? summaries.map((metric, i) => `, ${metric.sql} AS m${i}`).join('') : '') + ' ' + from;
-      const total = Number(db.prepare(`SELECT coalesce(sum(n),0) AS n FROM (${base} ${from})`).get(...args)!.n);
+      const groupBy = ` GROUP BY ${group}`;
+      const sql = base + (inline ? summaries.map((metric, i) => `, ${metric.sql} AS m${i}`).join('') : '') + ' ' + from + distinctMembership + groupBy;
+      const total = Number(db.prepare(`SELECT coalesce(sum(n),0) AS n FROM (${base} ${from}${groupBy})`).get(...args)!.n);
       const rows = db.prepare(sql + ' ORDER BY ' + ordering.join(',') + ' LIMIT ?').all(...(inline ? summaries.flatMap(metric => metric.args) : []), ...args, size);
       if ((budget.buckets -= rows.length) < 0) return unsupported('too many aggregation buckets');
       const buckets = rows.map(row => {
